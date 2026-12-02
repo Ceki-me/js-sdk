@@ -899,7 +899,7 @@ export class Client {
 
   private _onError(msg: Record<string, unknown>): void {
     const code = Number(msg.code ?? 0);
-    const reason = String(msg.reason ?? msg.message ?? '');
+    const reason = String(msg.reason ?? msg.message ?? '').trim();
     const sessionId = msg.session_id ? String(msg.session_id) : null;
 
     // Route session-specific errors to browser
@@ -936,15 +936,17 @@ export class Client {
     let err: CekiBrowserError;
     switch (code) {
       case -1012:
-        err = new InsufficientFunds(reason);
+        err = new InsufficientFunds(reason || undefined);
         this._rejectAllPending(err);
         break;
       case -1013:
-        err = new RateLimitExceeded(0, reason);
+        // relay sends retry_after as a string (e.g. "9"); accept both string and number
+        const retryAfter = Number(msg.retry_after ?? 0);
+        err = new RateLimitExceeded(Number.isFinite(retryAfter) ? retryAfter : 0, reason || undefined);
         this._rejectAllPending(err);
         break;
       case -1015:
-        err = new ProviderOffline(reason);
+        err = new ProviderOffline(reason || undefined);
         this._rejectFirstPendingRent(err);
         break;
       default:
