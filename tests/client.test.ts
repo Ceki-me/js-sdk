@@ -340,6 +340,55 @@ describe('generic error dispatch', () => {
     await expect(rentPromise).rejects.toThrow(RateLimitExceeded);
   });
 
+  it('-1013 reads retry_after from relay (string "9") and keeps non-empty default message', async () => {
+    const client = await createClient();
+    const ws = MockWebSocket.last();
+
+    const rentPromise = client.rent(42);
+    ws.receive({
+      type: 'error',
+      code: -1013,
+      retry_after: '9',
+    });
+
+    const err = await rentPromise.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RateLimitExceeded);
+    expect((err as RateLimitExceeded).retryAfter).toBe(9);
+    expect((err as Error).message).toBe('Rate limit exceeded');
+  });
+
+  it('-1013 reads retry_after as a number', async () => {
+    const client = await createClient();
+    const ws = MockWebSocket.last();
+
+    const rentPromise = client.rent(42);
+    ws.receive({
+      type: 'error',
+      code: -1013,
+      retry_after: 9,
+    });
+
+    const err = await rentPromise.catch((e: unknown) => e);
+    expect((err as RateLimitExceeded).retryAfter).toBe(9);
+  });
+
+  it('non-empty reason is preserved on RateLimitExceeded', async () => {
+    const client = await createClient();
+    const ws = MockWebSocket.last();
+
+    const rentPromise = client.rent(42);
+    ws.receive({
+      type: 'error',
+      code: -1013,
+      reason: 'burst limit',
+      retry_after: '5',
+    });
+
+    const err = await rentPromise.catch((e: unknown) => e);
+    expect((err as RateLimitExceeded).retryAfter).toBe(5);
+    expect((err as Error).message).toBe('burst limit');
+  });
+
   it('rejects pending rent with ProviderOffline on error code -1015', async () => {
     const client = await createClient();
     const ws = MockWebSocket.last();
@@ -352,6 +401,29 @@ describe('generic error dispatch', () => {
     });
 
     await expect(rentPromise).rejects.toThrow(ProviderOffline);
+  });
+
+  it('error classes keep a non-empty default message when reason is empty', async () => {
+    const client = await createClient();
+    const ws = MockWebSocket.last();
+
+    // -1012 InsufficientFunds with empty reason -> default message
+    const rent1 = client.rent(42);
+    ws.receive({ type: 'error', code: -1012 });
+    const err1 = await rent1.catch((e: unknown) => e);
+    expect((err1 as Error).message).toBe('Insufficient funds');
+
+    // -1015 ProviderOffline with empty reason -> default message
+    const rent2 = client.rent(42);
+    ws.receive({ type: 'error', code: -1015 });
+    const err2 = await rent2.catch((e: unknown) => e);
+    expect((err2 as Error).message).toBe('Provider offline');
+
+    // default branch with empty reason -> relay error code fallback
+    const rent3 = client.rent(42);
+    ws.receive({ type: 'error', code: -1099 });
+    const err3 = await rent3.catch((e: unknown) => e);
+    expect((err3 as Error).message).toBe('relay error -1099');
   });
 });
 
