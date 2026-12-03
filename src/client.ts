@@ -1202,6 +1202,12 @@ export class Client {
         session_id: sessionId,
         sdp: offerSdp,
         fingerprint,
+        // The host needs TURN/STUN to create its RTCPeerConnection with working
+        // ICE. Without ice_servers in the offer the provider's peer is created
+        // STUN-only (private host candidates are filtered), so ICE never
+        // completes through NAT and the cmd data channel never opens. Mirror
+        // the legacy front: send the same ICE servers the renter prefetched.
+        ice_servers: iceServers,
       });
 
       // Wait for DC to open after offer is sent (DC was created inside createOffer).
