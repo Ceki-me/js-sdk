@@ -1128,121 +1128,97 @@ export class Client {
       // no cmd DC → input dead.
       await Promise.resolve();
 
-      console.log('[p2p-diag] _initP2P: creating transport with iceServers=' + (iceServers?.length ?? 0));
-      const transport = new WebRTCTransport({
-        iceServers,
-        iceTransportPolicy: (typeof process !== 'undefined'
-          && process.env.CEKI_ICE_TRANSPORT_POLICY === 'relay')
-          ? 'relay'
-          : undefined,
-      });
+      console.log('[p2p-diag] _initP2P: building transport inside retry loop');
 
-      // Wire ICE candidate callback → WS signaling
-      transport.onIceCandidate = (candidate) => {
-        const payload: Record<string, unknown> = {
-          type: 'webrtc.ice_candidate',
-          session_id: sessionId,
-          candidate: candidate.candidate ?? '',
-          sdp_mid: candidate.sdpMid ?? null,
-          sdp_mline_index: candidate.sdpMLineIndex ?? 0,
-          fingerprint: transport.localFingerprint ?? '',
-        };
-        try {
-          this._wsSend(payload);
-        } catch {
-          // Best-effort ICE candidate send
-        }
-      };
-
-      // Wire CDP message callback → route to active browser
-      transport.onCdpMessage = (msg) => {
-        const cmdId = msg.id;
-        const method = String(msg.method ?? '');
-        const sid = String(msg.session_id ?? sessionId);
-        const browser = this._activeBrowsers.get(sid);
-        if (browser) {
-          if (cmdId != null) {
-            browser._onCdpResponse(msg, 'dc');
-          } else if (method) {
-            browser._onCdpEvent(msg);
-          }
-        }
-      };
-
-      // Wire capture-data callback → route video frames to the active browser.
-      // The extension intercepts Page.startScreencast and streams video-frame
-      // messages on the ceki-capture DC (not as CDP screencastFrame events).
-      transport.onCaptureData = (msg) => {
-        const browser = this._activeBrowsers.get(sessionId);
-        if (browser) {
-          browser._onCaptureData(msg);
-        }
-      };
-
-      // Wire connection state callback for lifecycle monitoring
-      transport.onConnectionState = (state) => {
-        if (state === 'failed') {
-          if (this._p2p !== null) {
-            this._p2p.close().catch(() => {});
-            this._p2p = null;
-          }
-        }
-      };
-
-      this._p2p = transport;
-
-      console.log('[p2p-diag] _initP2P: before createOffer');
-      const offerSdp = await transport.createOffer();
-      console.log('[p2p-diag] _initP2P: after createOffer, sdpLen=' + String(offerSdp?.length ?? 0));
-      const fingerprint = transport.localFingerprint ?? '';
-
-      console.log('[p2p-diag] _initP2P: sending webrtc.offer, sdpLen=' + String(offerSdp?.length ?? 0));
-      await this._wsSend({
-        type: 'webrtc.offer',
-        session_id: sessionId,
-        sdp: offerSdp,
-        fingerprint,
-        // The host needs TURN/STUN to create its RTCPeerConnection with working
-        // ICE. Without ice_servers in the offer the provider's peer is created
-        // STUN-only (private host candidates are filtered), so ICE never
-        // completes through NAT and the cmd data channel never opens. Mirror
-        // the legacy front: send the same ICE servers the renter prefetched.
-        ice_servers: iceServers,
-      });
-
-      // Wait for DC to open after offer is sent (DC was created inside createOffer).
-      // Cold-start retry: provider may still be booting (relay buffers the offer
-      // until the extension connects, ~15-20s in dev). Give the DC a RETRY_STEP_MS
-      // window; if it doesn't open we tear the transport down and re-issue the
-      // offer on a fresh pc until the 90s budget is exhausted. _p2pReady is set
-      // only when DC is actually usable — rent() waits on this.
+      // The transport is created INSIDE the retry loop (one fresh pc per
+      // attempt). The pre-loop block that used to create + offer + send once
+      // and then re-offer on the SAME pc in the first loop iteration caused a
+      // DOUBLE webrtc.offer on one RTCPeerConnection: each createOffer()
+      // spawned a second 'ceki-cmd' data channel on the same pc, the host
+      // rebuilt its controller peer per offer, and the late answer for the
+      // first offer was dropped as 'stale answer ignored' while the second
+      // handshake never completed. Sending exactly one offer per attempt fixes
+      // the handshake: host answers the ONE offer, the DC opens, no stale-race.
       let opened = false;
       while (Date.now() < deadline) {
-        const attempt = this._p2p ?? (() => {
-          // (the transport above was already assigned; this branch is for a
-          // rebuild after a timeout)
-          const t = new WebRTCTransport({
-            iceServers,
-            iceTransportPolicy: (typeof process !== 'undefined'
-              && process.env.CEKI_ICE_TRANSPORT_POLICY === 'relay')
-              ? 'relay'
-              : undefined,
-          });
-          t.onIceCandidate = transport.onIceCandidate;
-          t.onCdpMessage = transport.onCdpMessage;
-          t.onCaptureData = transport.onCaptureData;
-          t.onConnectionState = transport.onConnectionState;
-          this._p2p = t;
-          return t;
-        })();
+        // Fresh transport per attempt (a closed pc can't be reused). The first
+        // iteration builds the initial pc; later iterations rebuild after the
+        // 15s DC-timeout. Callbacks are wired per-attempt so they close over
+        // THIS transport (its own localFingerprint / pending state), not a
+        // pre-loop prototype.
+        const attempt = new WebRTCTransport({
+          iceServers,
+          iceTransportPolicy: (typeof process !== 'undefined'
+            && process.env.CEKI_ICE_TRANSPORT_POLICY === 'relay')
+            ? 'relay'
+            : undefined,
+        });
+
+        // Wire ICE candidate callback → WS signaling
+        attempt.onIceCandidate = (candidate) => {
+          const payload: Record<string, unknown> = {
+            type: 'webrtc.ice_candidate',
+            session_id: sessionId,
+            candidate: candidate.candidate ?? '',
+            sdp_mid: candidate.sdpMid ?? null,
+            sdp_mline_index: candidate.sdpMLineIndex ?? 0,
+            fingerprint: attempt.localFingerprint ?? '',
+          };
+          try {
+            this._wsSend(payload);
+          } catch {
+            // Best-effort ICE candidate send
+          }
+        };
+
+        // Wire CDP message callback → route to active browser
+        attempt.onCdpMessage = (msg) => {
+          const cmdId = msg.id;
+          const method = String(msg.method ?? '');
+          const sid = String(msg.session_id ?? sessionId);
+          const browser = this._activeBrowsers.get(sid);
+          if (browser) {
+            if (cmdId != null) {
+              browser._onCdpResponse(msg, 'dc');
+            } else if (method) {
+              browser._onCdpEvent(msg);
+            }
+          }
+        };
+
+        // Wire capture-data callback → route video frames to the active browser.
+        attempt.onCaptureData = (msg) => {
+          const browser = this._activeBrowsers.get(sessionId);
+          if (browser) {
+            browser._onCaptureData(msg);
+          }
+        };
+
+        // Wire connection state callback for lifecycle monitoring
+        attempt.onConnectionState = (state) => {
+          if (state === 'failed') {
+            if (this._p2p !== null) {
+              this._p2p.close().catch(() => {});
+              this._p2p = null;
+            }
+          }
+        };
+
+        this._p2p = attempt;
         try {
-          if (this._p2p !== attempt) this._p2p = attempt;
           const offer = await attempt.createOffer();
           await this._wsSend({
             type: 'webrtc.offer',
             session_id: sessionId,
             sdp: offer,
-            fingerprint: attempt.localFingerprint ?? fingerprint,
+            fingerprint: attempt.localFingerprint ?? '',
+            // The host needs TURN/STUN to create its RTCPeerConnection with
+            // working ICE. Without ice_servers in the offer the provider's peer
+            // is created STUN-only (private host candidates are filtered), so
+            // ICE never completes through NAT and the cmd data channel never
+            // opens. Mirror the legacy front: send the same ICE servers the
+            // renter prefetched.
+            ice_servers: iceServers,
           });
           await Promise.race([
             attempt.waitForDcOpen(),

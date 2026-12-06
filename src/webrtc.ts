@@ -446,9 +446,17 @@ export class WebRTCTransport {
     // Reset DC-open promise for the new connection
     this._resetDcOpen();
 
-    // Create ceki-cmd data channel (renter->host CDP commands)
-    this._cmdDc = pc.createDataChannel('ceki-cmd', { ordered: true });
-    this._wireCmdDc(this._cmdDc);
+    // Create the ceki-cmd data channel (renter→host CDP commands) exactly
+    // once per pc. A previous bug re-offered on the SAME pc from the retry
+    // loop, so createOffer() ran twice and spawned a SECOND 'ceki-cmd'
+    // channel on one pc — the host's ondatachannel overwrote its commandDC
+    // reference, and the open event for the first channel raced the second
+    // handshake. Guard: reuse the existing channel if it's already attached
+    // to this pc.
+    if (this._cmdDc === null || this._cmdDc.readyState === 'closed') {
+      this._cmdDc = pc.createDataChannel('ceki-cmd', { ordered: true });
+      this._wireCmdDc(this._cmdDc);
+    }
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
