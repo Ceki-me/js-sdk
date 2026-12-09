@@ -93,6 +93,27 @@ export class ProviderDisconnected extends CekiBrowserError {
   }
 }
 
+/**
+ * A CloudBrowser subscription rent could not be resolved.
+ *
+ * The backend answers with a specific reason before any relay traffic starts:
+ * 403 `subscription_not_allowed` (not the caller's / inactive / unpaid /
+ * expired), 409 `browser_busy`, 409 `no_browsers_available`,
+ * 409 `subscription_parallel_limit`. All of them arrive here with the
+ * backend's own message and HTTP status, so a caller can tell a genuinely
+ * broken subscription from an "all browsers busy, retry later".
+ */
+export class SubscriptionRentError extends CekiBrowserError {
+  status: number;
+  code: string | null;
+  constructor(message: string, status = 0, code: string | null = null) {
+    super(message);
+    this.name = 'SubscriptionRentError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 export class CdpUnrecoverable extends CekiBrowserError {
   lastError: string;
   constructor(lastError: string) {

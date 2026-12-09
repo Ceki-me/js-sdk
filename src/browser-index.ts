@@ -45,6 +45,7 @@ export {
   ConnectionLost,
   ProviderOffline,
   ProviderDisconnected,
+  SubscriptionRentError,
   CdpUnrecoverable,
   ChatSendFailed,
   CaptchaError,
@@ -67,6 +68,8 @@ export type {
   CaptchaOptions,
   CaptchaResult,
   SessionInfo,
+  SubscriptionInfo,
+  SubscriptionBrowser,
 } from './types.js';
 export { WebRTCTransport, CaptureChunkReassembler } from './webrtc-browser.js';
 export type { WebRTCConfig, RTCIceServer } from './webrtc-browser.js';

@@ -28,6 +28,7 @@ export {
   ConnectionLost,
   ProviderOffline,
   ProviderDisconnected,
+  SubscriptionRentError,
   CdpUnrecoverable,
   ChatSendFailed,
   CaptchaError,
@@ -54,6 +55,8 @@ export type {
   CaptchaOptions,
   CaptchaResult,
   SessionInfo,
+  SubscriptionInfo,
+  SubscriptionBrowser,
 } from './types.js';
 
 export {
