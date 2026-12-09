@@ -90,6 +90,42 @@ export interface RentOptions {
    * 1..64.
    */
   slot?: number;
+  /**
+   * CloudBrowser subscription rent (type 3). Rent a free browser of the
+   * subscription's group at $0/min — the owner already paid the monthly fee.
+   *
+   * When set, `scheduleId` in `rent()` becomes optional: the SDK resolves the
+   * currently free browser of the group over REST (`POST /api/sessions
+   * {subscription_id}`) and then forwards the id in the rent message. The
+   * subscription is what authorizes a browser marked `private` — browsers in
+   * subscription groups are private, so a rent without this id is refused
+   * with 403 `browser_private`.
+   */
+  subscriptionId?: number;
+}
+
+/** A CloudBrowser (type 3) subscription returned by `mySubscriptions()`. */
+export interface SubscriptionInfo {
+  subscription_id: number;
+  type?: string;
+  group?: {
+    id: number;
+    label: string;
+    icon?: string | null;
+  } | null;
+  /** Member browsers of the group (agent endpoint only). */
+  browsers?: SubscriptionBrowser[];
+  plan_key?: string | null;
+  geo_key?: string | null;
+  expires_at?: string | null;
+}
+
+export interface SubscriptionBrowser {
+  browser_id: number;
+  name?: string | null;
+  geo?: string | null;
+  browser_name?: string | null;
+  online?: boolean;
 }
 
 /**

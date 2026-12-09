@@ -14,6 +14,7 @@ import {
   ProviderOffline,
   CdpUnrecoverable,
   TransportError,
+  SubscriptionRentError,
 } from './errors.js';
 import { Browser } from './browser.js';
 import { Humanizer } from './humanize/humanizer.js';
@@ -21,7 +22,7 @@ import { HumanProfile } from './humanize/profile.js';
 import { WebRTCTransport } from './webrtc.js';
 import { ClientVault } from './vault.js';
 import type { RTCIceServer } from './webrtc.js';
-import type { ConnectOptions, BrowserOption, Match, RentOptions, SessionInfo } from './types.js';
+import type { ConnectOptions, BrowserOption, Match, RentOptions, SessionInfo, SubscriptionInfo } from './types.js';
 
 const BACKOFF_SCHEDULE = [1, 2, 4, 8, 16, 32, 60];
 const MAX_RECONNECT_ATTEMPTS = 10;
@@ -133,6 +134,67 @@ export class Client {
     this._ws.send(JSON.stringify(msg));
   }
 
+  /** @internal — Bearer (+ optional basic-auth) headers for plain REST calls. */
+  private _apiHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {
+      'Authorization': `Bearer ${this._apiKey}`,
+    };
+    if (this._basicAuth) {
+      const raw = `${this._basicAuth[0]}:${this._basicAuth[1]}`;
+      const enc = typeof Buffer !== 'undefined'
+        ? Buffer.from(raw).toString('base64')
+        : btoa(raw);
+      headers['X-Basic-Auth'] = `Basic ${enc}`;
+    }
+    return headers;
+  }
+
+  /**
+   * Resolve the currently free browser of a CloudBrowser subscription.
+   *
+   * `POST /api/sessions {subscription_id}` lets the backend pick a free browser
+   * from the subscription's group (it applies the parallel limit, the geo
+   * preference and the online check), creates a Pending session and returns
+   * its `schedule_id`. The relay's rent schema still requires `browser_id`, so
+   * that schedule is what we rent — with `subscription_id` forwarded alongside
+   * it, which is what authorizes the (private) browser and reuses the Pending
+   * session at $0/min.
+   *
+   * Every backend refusal is surfaced as a SubscriptionRentError carrying the
+   * HTTP status and the machine-readable `code`, so callers can distinguish
+   * "subscription is broken" (403) from "all browsers busy, retry" (409).
+   * @internal
+   */
+  private async _resolveSubscriptionBrowser(subscriptionId: number): Promise<number> {
+    const url = `${this._apiUrl}/api/sessions`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { ...this._apiHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subscription_id: subscriptionId, mode: 'incognito' }),
+    });
+
+    if (!resp.ok) {
+      let message = `${resp.status} ${resp.statusText}`;
+      let code: string | null = null;
+      try {
+        const body = await resp.json() as { message?: unknown; code?: unknown };
+        if (typeof body?.message === 'string') message = body.message;
+        if (typeof body?.code === 'string') code = body.code;
+      } catch { /* non-JSON body — keep the HTTP status text */ }
+      throw new SubscriptionRentError(message, resp.status, code);
+    }
+
+    const body = await resp.json() as { schedule_id?: unknown; joined?: unknown };
+    const scheduleId = Number(body?.schedule_id);
+    if (!Number.isInteger(scheduleId) || scheduleId <= 0) {
+      throw new SubscriptionRentError(
+        `subscription rent: backend returned no schedule_id (${JSON.stringify(body)})`,
+        resp.status,
+      );
+    }
+    return scheduleId;
+  }
+
   async search(
     filters?: Record<string, unknown>,
     limit?: number,
@@ -205,14 +267,59 @@ export class Client {
     return (Array.isArray(items) ? items : []) as BrowserOption[];
   }
 
-  async rent(scheduleId: number, opts?: RentOptions): Promise<Browser> {
-    const rentMsg: Record<string, unknown> = { type: 'rent', browser_id: scheduleId };
+  /**
+   * The owner's active paid CloudBrowser (type 3) subscriptions.
+   *
+   * `myBrowsers()` intentionally returns only the flat `data` array (backward
+   * compatibility: it has always been `BrowserOption[]`), so the subscription
+   * half of `/api/agent/browsers` is exposed here instead. Each entry carries
+   * the group and its member browsers; pass `subscription_id` to `rent()` to
+   * get a $0/min browser from that group.
+   */
+  async mySubscriptions(): Promise<SubscriptionInfo[]> {
+    const url = `${this._apiUrl}/api/agent/browsers`;
+    const headers = this._apiHeaders();
+    const resp = await fetch(url, { headers });
+    if (!resp.ok) {
+      throw new TransportError(`mySubscriptions request failed: ${resp.status} ${resp.statusText}`);
+    }
+    const body = await resp.json();
+    const subs = (body as Record<string, unknown>).subscriptions;
+    return (Array.isArray(subs) ? subs : []) as SubscriptionInfo[];
+  }
+
+  async rent(scheduleId: number | null, opts?: RentOptions): Promise<Browser> {
+    const subscriptionId = opts?.subscriptionId;
+
+    // CloudBrowser subscription rent. Browsers that belong to a subscription
+    // group are flagged `private` on the backend, and a rent that cannot name
+    // the subscription authorizing it is refused with 403 `browser_private` —
+    // so the subscription_id has to travel in the rent message, not only in a
+    // side REST call. The relay forwards it to `POST /api/sessions`, which
+    // reuses the Pending session resolved here and tags rent_price=0.
+    let resolvedScheduleId = scheduleId;
+    if (subscriptionId != null) {
+      if (resolvedScheduleId == null) {
+        resolvedScheduleId = await this._resolveSubscriptionBrowser(subscriptionId);
+      }
+    } else if (resolvedScheduleId == null) {
+      throw new CekiBrowserError('rent requires scheduleId or opts.subscriptionId');
+    }
+
+    const rentMsg: Record<string, unknown> = { type: 'rent', browser_id: resolvedScheduleId };
     if (opts?.mode) rentMsg.mode = opts.mode;
     if (opts?.pacingProfile) rentMsg.pacing_profile = opts.pacingProfile;
     if (opts?.slot != null) rentMsg.slot = opts.slot;
+    // Subscription authorization — without it the backend refuses a private
+    // browser of the group with 403 browser_private.
+    if (subscriptionId != null) rentMsg.subscription_id = subscriptionId;
     this._wsSend(rentMsg);
 
-    const key = `rent:${scheduleId}`;
+    // Keyed by the schedule that is actually rented: a subscription rent may
+    // have been resolved from an id the caller did not pass, and the relay's
+    // match carries the resolved schedule_id — a mismatch here would leave the
+    // promise waiting on a key nothing ever resolves.
+    const key = `rent:${resolvedScheduleId}`;
 
     // 1. Wait for match from relay
     const match = await new Promise<Match>((resolve, reject) => {
@@ -222,7 +329,7 @@ export class Client {
       }, 90000);
 
       this._pendingRents.set(key, {
-        scheduleId,
+        scheduleId: resolvedScheduleId as number,
         eventId: null,
         opts,
         resolve,

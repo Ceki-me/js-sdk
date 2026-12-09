@@ -26,6 +26,7 @@ import {
   NotOwner,
   SessionNotFound,
   SessionEnded,
+  SubscriptionRentError,
 } from '../src/errors.js';
 
 beforeEach(() => {
@@ -189,7 +190,6 @@ describe('rent()', () => {
     const ws = MockWebSocket.last();
 
     const rentPromise = client.rent(42);
-
     ws.receive({ type: 'rent_pending', event_id: 'evt-2' });
     ws.receive({
       type: 'rent.error',
@@ -199,6 +199,141 @@ describe('rent()', () => {
     });
 
     await expect(rentPromise).rejects.toThrow(ProviderOffline);
+  });
+
+  describe('subscription rent', () => {
+    it('forwards subscription_id in the rent message when scheduleId is given', async () => {
+      const client = await createClient();
+      const ws = MockWebSocket.last();
+
+      const rentPromise = client.rent(42, { subscriptionId: 668 });
+
+      expect(ws.sent).toContainEqual({ type: 'rent', browser_id: 42, subscription_id: 668 });
+
+      ws.receive({ type: 'rent_pending', event_id: 'evt-sub' });
+      ws.receive({
+        type: 'match',
+        event_id: 'evt-sub',
+        schedule_id: 42,
+        session_id: 'sess-sub',
+        chat_topic_id: null,
+        provider_user_id: 7,
+        browser_info: { ua: 'Chrome' },
+      });
+
+      const browser = await rentPromise;
+      expect(browser.sessionId).toBe('sess-sub');
+    });
+
+    it('omits subscription_id when not given (backward compat)', async () => {
+      const client = await createClient();
+      const ws = MockWebSocket.last();
+
+      const rentPromise = client.rent(42);
+
+      expect(ws.sent).toContainEqual({ type: 'rent', browser_id: 42 });
+      expect(ws.sent.some((m: Record<string, unknown>) => 'subscription_id' in m)).toBe(false);
+
+      ws.receive({ type: 'rent_pending', event_id: 'evt-nosub' });
+      ws.receive({
+        type: 'match',
+        event_id: 'evt-nosub',
+        schedule_id: 42,
+        session_id: 'sess-nosub',
+        chat_topic_id: null,
+        provider_user_id: 7,
+        browser_info: { ua: 'Chrome' },
+      });
+
+      await rentPromise;
+    });
+
+    it('resolves the free browser over REST when only subscriptionId is given', async () => {
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ session_id: 9001, schedule_id: 43664, joined: false }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
+
+      const client = await createClient();
+      const ws = MockWebSocket.last();
+
+      const rentPromise = client.rent(null, { subscriptionId: 668 });
+
+      // The REST resolve has to settle before the rent goes out.
+      await vi.advanceTimersByTimeAsync(1);
+
+      const [url, opts] = mockFetch.mock.calls[0];
+      expect(url).toContain('/api/sessions');
+      expect(opts.method).toBe('POST');
+      expect(JSON.parse(opts.body)).toEqual({ subscription_id: 668, mode: 'incognito' });
+      expect(opts.headers.Authorization).toBe('Bearer test-key');
+
+      expect(ws.sent).toContainEqual({ type: 'rent', browser_id: 43664, subscription_id: 668 });
+
+      ws.receive({ type: 'rent_pending', event_id: 'evt-resolved' });
+      ws.receive({
+        type: 'match',
+        event_id: 'evt-resolved',
+        schedule_id: 43664,
+        session_id: 'sess-resolved',
+        chat_topic_id: null,
+        provider_user_id: 7,
+        browser_info: { ua: 'Chrome' },
+      });
+
+      const browser = await rentPromise;
+      // Match resolves on the resolved schedule, not the null the caller passed.
+      expect(browser.sessionId).toBe('sess-resolved');
+      expect(browser.scheduleId).toBe(43664);
+
+      vi.unstubAllGlobals();
+    });
+
+    it('throws SubscriptionRentError with the backend code on 403', async () => {
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: false,
+        status: 403,
+        statusText: 'Forbidden',
+        json: async () => ({ message: 'Subscription is not active or not allowed', code: 'subscription_not_allowed' }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
+
+      const client = await createClient();
+
+      const err = await client.rent(null, { subscriptionId: 999 }).catch(e => e);
+      expect(err).toBeInstanceOf(SubscriptionRentError);
+      expect(err.status).toBe(403);
+      expect(err.code).toBe('subscription_not_allowed');
+      expect(err.message).toContain('not active or not allowed');
+
+      vi.unstubAllGlobals();
+    });
+
+    it('throws SubscriptionRentError on 409 browser_busy', async () => {
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: false,
+        status: 409,
+        statusText: 'Conflict',
+        json: async () => ({ message: 'Browser is currently in use', code: 'browser_busy' }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
+
+      const client = await createClient();
+
+      const err = await client.rent(null, { subscriptionId: 668 }).catch(e => e);
+      expect(err).toBeInstanceOf(SubscriptionRentError);
+      expect(err.status).toBe(409);
+      expect(err.code).toBe('browser_busy');
+
+      vi.unstubAllGlobals();
+    });
+
+    it('throws when neither scheduleId nor subscriptionId is given', async () => {
+      const client = await createClient();
+      await expect(client.rent(null)).rejects.toThrow(/scheduleId or opts\.subscriptionId/);
+    });
   });
 
   it('rejects with TimeoutError after 90s', async () => {
