@@ -354,6 +354,67 @@ export type ProgressOptions = {
   desc: string;
 };
 
+/** Options for `ContractClient.tasks()`.
+ *
+ *  `page`/`perPage` map 1:1 onto the `get-contract-events` MCP tool
+ *  arguments. NOTE the wire key is `perPage` (camelCase) — the backend
+ *  silently ignores `per_page` and falls back to its default of 50.
+ *  Backend validation: `perPage` is `nullable|integer|min:1|max:100`.
+ *
+ *  `all` walks every page and returns the merged, id-deduped set. It is
+ *  opt-in because the historical (and still default) behaviour is a
+ *  single page — turning full traversal on by default would multiply
+ *  request count for every existing caller.
+ */
+export type TasksOptions = {
+  /** 1-based page number. Defaults to 1 (backend default). */
+  page?: number;
+  /** Page size, 1..100. Defaults to 50 (backend default). */
+  perPage?: number;
+  /** Walk all pages, merge `data[]`, dedup by event `id`. */
+  all?: boolean;
+  /** Max pages `all` will walk — guards against a backend whose
+   *  `last_page` keeps growing mid-traversal. Defaults to 200. */
+  maxPages?: number;
+};
+
+/** Normalised `get-contract-events` response shape.
+ *
+ *  A Laravel paginator: `data[]` plus the paging envelope. `total` counts
+ *  TOP-LEVEL events only, while each page's `data[]` also carries their
+ *  descendant events — so `data.length` is normally larger than
+ *  `per_page` and the sum of all pages is larger than `total`. Do not
+ *  use `data.length` as a progress or completion signal; use `total`
+ *  and `last_page`.
+ */
+export type TasksResult = {
+  data: unknown[];
+  current_page: number;
+  last_page: number;
+  per_page: number;
+  total: number;
+  /** True when `all` was requested and the traversal was cut short by
+   *  `maxPages` before reaching `last_page`. */
+  truncated?: boolean;
+  [key: string]: unknown;
+};
+
+/** How many `get-contract-events` pages `{all: true}` fetches in flight. */
+export const TASKS_PAGE_CONCURRENCY = 5;
+
+/** True when a tool result looks like a Laravel paginator. */
+export function isPaginated(value: unknown): value is TasksResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return Array.isArray((value as Record<string, unknown>)['data']);
+}
+
+/** Coerce a backend `last_page` into a sane positive integer. */
+function clampPage(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.floor(n);
+}
+
 export type ProgressResult = {
   status_correction: unknown;
   comment: unknown;
@@ -449,8 +510,125 @@ export class ContractClient {
     return this.call(TOOL_MAP.members, { contract_id: Number(contractId) });
   }
 
-  async tasks(contractId: number): Promise<unknown> {
-    return this.call(TOOL_MAP.tasks, { contract_id: Number(contractId) });
+  /** Contract events — one page by default, everything with `{all: true}`.
+   *
+   * The wire tool (`get-contract-events`) is paginated and defaults to
+   * `per_page=50`. A bare `tasks(cid)` returns exactly one page, which is
+   * the pre-1.24 behaviour — keep it that way for every existing caller
+   * that inspects the paginator envelope itself.
+   *
+   * Callers that need the whole contract (occupancy checks, dedup,
+   * "find the stuck tasks" sweeps) must pass `{all: true}`: pages are
+   * walked until `last_page`, merged and deduped by event `id`.
+   *
+   * @example
+   * const page2 = await client.tasks(47, { page: 2, perPage: 100 });
+   * const everything = await client.tasks(47, { all: true });
+   * console.log(everything.total, everything.data.length);
+   */
+  async tasks(contractId: number, opts: TasksOptions = {}): Promise<TasksResult> {
+    const cid = Number(contractId);
+    const tool = TOOL_MAP.tasks;
+
+    const baseArgs = cleanArgs({
+      contract_id: cid,
+      page: opts.page,
+      perPage: opts.perPage,
+    }) as Record<string, unknown>;
+
+    const first = (await this.call(tool, baseArgs)) as TasksResult;
+    if (!opts.all || !isPaginated(first)) return first;
+
+    return this._collectAllPages(tool, cid, {
+      perPage: opts.perPage,
+      first,
+      maxPages: opts.maxPages ?? 200,
+    });
+  }
+
+  /** Walk the remaining pages of a paginated tool, merge and dedup by id.
+   *
+   * Pages are fetched in batches of {@link TASKS_PAGE_CONCURRENCY}
+   * because a sequential walk of a large contract (1467 events on c47's
+   * neighbours, 15+ pages) blows a one-minute polling budget on its own.
+   * A failed page is NOT silently swallowed — the whole call rejects, so
+   * a caller never mistakes a partial result for a complete one.
+   *
+   * Dedup is mandatory, not defensive: the backend pages over a moving
+   * ordering, so consecutive pages overlap (observed on c47: page 1 and
+   * page 2 share events). Map keeps the last-seen copy.
+   */
+  private async _collectAllPages(
+    tool: string,
+    cid: number,
+    opts: { perPage?: number; first: TasksResult; maxPages: number },
+  ): Promise<TasksResult> {
+    const seen = new Map<unknown, unknown>();
+    const absorb = (page: TasksResult): void => {
+      for (const e of page.data) {
+        const eid = e && typeof e === 'object' ? (e as Record<string, unknown>)['id'] : undefined;
+        if (eid !== undefined && eid !== null) seen.set(eid, e);
+        else seen.set(Symbol('id-less'), e);
+      }
+    };
+    absorb(opts.first);
+
+    // last_page is re-read from every page: the backend recomputes it and
+    // an event created mid-walk shifts it. Cap it so a contract that keeps
+    // growing cannot pin us in an unbounded loop.
+    let lastPage = clampPage(opts.first.last_page);
+    let truncated = false;
+    let next = 2;
+
+    while (next <= lastPage) {
+      if (next > opts.maxPages) {
+        truncated = true;
+        break;
+      }
+      const batch: number[] = [];
+      for (let p = next; p < next + TASKS_PAGE_CONCURRENCY && p <= lastPage; p++) {
+        if (p > opts.maxPages) {
+          truncated = true;
+          break;
+        }
+        batch.push(p);
+      }
+      if (batch.length === 0) break;
+
+      const results = await Promise.all(
+        batch.map((page) =>
+          this.call(
+            tool,
+            cleanArgs({
+              contract_id: cid,
+              page,
+              perPage: opts.perPage,
+            }) as Record<string, unknown>,
+          ) as Promise<TasksResult>,
+        ),
+      );
+      for (const page of results) {
+        if (isPaginated(page)) {
+          absorb(page);
+          lastPage = Math.max(lastPage, clampPage(page.last_page));
+        }
+      }
+      next = batch[batch.length - 1] + 1;
+    }
+
+    const first = opts.first;
+    return {
+      ...first,
+      data: [...seen.values()],
+      current_page: 1,
+      last_page: lastPage,
+      per_page: seen.size,
+      total:
+        typeof first.total === 'number' && Number.isFinite(first.total)
+          ? first.total
+          : seen.size,
+      ...(truncated ? { truncated: true } : {}),
+    };
   }
 
   /** Contract events assigned to me — the agent's plate feed.

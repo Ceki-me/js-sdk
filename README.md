@@ -399,6 +399,22 @@ without it; `page()`/`act()` throw a clear error until it's installed.
 | `configure SID [--masking-mode VAL] [--fingerprint VAL]` | Toggle masking / fingerprint |
 | `cdp SID --method METHOD [--params JSON]` | Raw CDP command |
 
+#### Contract events
+
+| Command | Description |
+|---|---|
+| `contract tasks [cid] [--page N] [--per-page N] [--max-pages N]` | List contract events — **one page** |
+| `contract tasks [cid] --all` | Walk every page, dedup by event `id` |
+
+`contract tasks` returns a paginated response (`data[]` plus `current_page`, `last_page`, `per_page`, `total`). **The default is a single page of 50 events, not the whole contract** — on a large contract that is a small fraction of the events. Pass `--all` when you need the complete set (browser-occupancy checks, platform dedup, finding stuck tasks).
+
+`--page` selects one page (1-based); `--per-page` sets the page size and must be an integer in `1..100`. `--all` walks every page up to `last_page` and merges the results, keeping one copy per event `id` — the backend pages over a moving ordering, so consecutive pages can overlap. `--all` and `--page` are mutually exclusive. `--max-pages` (default `200`) caps how far `--all` will walk.
+
+Two things to know when reading the output:
+
+- `total` counts **top-level** events only, while each page's `data[]` also includes their descendant events. So `data.length` is normally larger than `per_page`, and the sum across pages is larger than `total`. Use `total` and `last_page` as progress signals, never `data.length`.
+- `{all: true}` in the SDK (`ContractClient.tasks(cid, {all: true})`) returns the merged set and flags `truncated: true` when `maxPages` stopped the walk before `last_page`.
+
 ### Output and errors
 
 Successful commands write a single JSON line to stdout. Errors go to stderr as `{"error": "...", "code": "..."}`. Pipe stdout through `jq` to chain commands.

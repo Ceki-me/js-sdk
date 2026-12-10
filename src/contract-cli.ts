@@ -308,9 +308,45 @@ export async function cmdContract(argv: string[]): Promise<number> {
           err('no contract id (positional or CEKI_CONTRACT_IDS)', 'args');
           return 1;
         }
+        const all = args.flags['all'] !== undefined && flagStr(args, 'all') !== 'false';
+        let page: number | undefined;
+        let perPage: number | undefined;
+        let maxPages: number | undefined;
+        try {
+          page = flagInt(args, 'page');
+          perPage = flagInt(args, 'per-page');
+          maxPages = flagInt(args, 'max-pages');
+        } catch (e) {
+          err((e as Error).message, 'args');
+          return 1;
+        }
+        if (page !== undefined && (!Number.isInteger(page) || page < 1)) {
+          err(`--page must be an integer >= 1, got ${page}`, 'args');
+          return 1;
+        }
+        if (
+          perPage !== undefined &&
+          (!Number.isInteger(perPage) || perPage < 1 || perPage > 100)
+        ) {
+          err(
+            `--per-page must be an integer between 1 and 100 (backend limit), got ${perPage}`,
+            'args',
+          );
+          return 1;
+        }
+        if (maxPages !== undefined && (!Number.isInteger(maxPages) || maxPages < 1)) {
+          err(`--max-pages must be an integer >= 1, got ${maxPages}`, 'args');
+          return 1;
+        }
+        if (all && page !== undefined) {
+          err('--all and --page are mutually exclusive (--all walks every page)', 'args');
+          return 1;
+        }
         for (const cid of ids) {
           process.stdout.write(`--- contract ${cid} ---\n`);
-          dump(await client.tasks(Number(cid)));
+          dump(
+            await client.tasks(Number(cid), { all, page, perPage, maxPages }),
+          );
         }
         return 0;
       }

@@ -1373,7 +1373,14 @@ Commands:
 
   contract list
   contract members <cid>
-  contract tasks [cid]                (default: CEKI_CONTRACT_IDS)
+  contract tasks [cid]                ONE page only (default; --all for everything)
+                                      --page N        specific page (1-based)
+                                      --per-page N    page size, 1..100 (default 50)
+                                      --all           walk ALL pages, dedup by event id
+                                                      ⚠️ without --all you see ~1 page of
+                                                      the contract, NOT the full set
+                                      --max-pages N   cap for --all (default 200)
+                                      (default cid: CEKI_CONTRACT_IDS)
   contract my-events                  (get-my-events — contract events assigned to me; the plate feed)
   contract call-human <eid> --kind input|review|stuck --desc "..."
   contract task <eid>
