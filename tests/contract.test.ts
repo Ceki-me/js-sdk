@@ -562,6 +562,133 @@ describe('myEvents() / myJobs() wire-name swap', () => {
   });
 });
 
+// ── myEvents()/myJobs(): `jobs` envelope pagination ───────────────
+//
+// Both tools put their list under `jobs` (NOT `data`) and omit
+// `last_page` — only current_page/per_page/total. Pagination therefore
+// keys off `total`, and the merged list comes back under both keys.
+
+/** A `jobs`-envelope page. */
+function jobsPage(opts: {
+  page: number;
+  total: number;
+  perPage: number;
+  items: Record<string, unknown>[];
+}) {
+  return mcpText({
+    jobs: opts.items,
+    current_page: opts.page,
+    per_page: opts.perPage,
+    total: opts.total,
+  });
+}
+
+describe('myEvents() — jobs envelope', () => {
+  it('exposes the list under both jobs and data', async () => {
+    const { http } = makeHttp({
+      body: jobsPage({
+        page: 1,
+        total: 2,
+        perPage: 50,
+        items: [{ event_id: 10 }, { event_id: 9 }],
+      }),
+    });
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    const r = await c.myEvents();
+    const ids = (list: unknown[]) => list.map((e) => (e as { event_id: number }).event_id);
+    expect(ids(r.data)).toEqual([10, 9]);
+    expect(ids(r.jobs)).toEqual([10, 9]);
+    expect(r.total).toBe(2);
+    expect(r.per_page).toBe(2);
+  });
+
+  it('derives pages from total when last_page is absent', async () => {
+    const { http, cap } = makeHttp([
+      { body: jobsPage({ page: 1, total: 3, perPage: 1, items: [{ event_id: 30 }] }) },
+      { body: jobsPage({ page: 2, total: 3, perPage: 1, items: [{ event_id: 29 }] }) },
+      { body: jobsPage({ page: 3, total: 3, perPage: 1, items: [{ event_id: 28 }] }) },
+    ]);
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    const r = await c.myEvents();
+    expect((r.data as { event_id: number }[]).map((e) => e.event_id)).toEqual([30, 29, 28]);
+    expect(cap.posts).toHaveLength(3);
+  });
+
+  it('dedups overlapping pages by event_id', async () => {
+    const { http } = makeHttp([
+      { body: jobsPage({ page: 1, total: 3, perPage: 2, items: [{ event_id: 5 }, { event_id: 4 }] }) },
+      { body: jobsPage({ page: 2, total: 3, perPage: 2, items: [{ event_id: 4 }, { event_id: 3 }] }) },
+    ]);
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    const r = await c.myEvents();
+    const ids = (r.data as { event_id: number }[]).map((e) => e.event_id);
+    expect(ids).toEqual([5, 4, 3]);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('makes a single request when the feed fits one page', async () => {
+    const { http, cap } = makeHttp({
+      body: jobsPage({ page: 1, total: 2, perPage: 50, items: [{ event_id: 1 }, { event_id: 2 }] }),
+    });
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    await c.myEvents();
+    expect(cap.posts).toHaveLength(1);
+  });
+
+  it('forwards perPage to the backend', async () => {
+    const { http, cap } = makeHttp({
+      body: jobsPage({ page: 1, total: 1, perPage: 1, items: [{ event_id: 1 }] }),
+    });
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    await c.myEvents({ perPage: 100 });
+    expect(lastArgs(cap)).toEqual({ perPage: 100 });
+  });
+
+  it('honours maxPages as a hard cap', async () => {
+    // total/perPage claims 100 pages; the cap must stop us well before that
+    const page = (n: number) =>
+      jobsPage({ page: n, total: 100, perPage: 1, items: [{ event_id: n }] });
+    const { http, cap } = makeHttp([
+      { body: page(1) },
+      { body: page(2) },
+      { body: page(3) },
+      { body: page(4) },
+    ]);
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    await c.myEvents({ maxPages: 3 });
+    expect(cap.posts).toHaveLength(3);
+  });
+
+  it('rejects a failed page instead of returning a silent partial feed', async () => {
+    const { http } = makeHttp([
+      { body: jobsPage({ page: 1, total: 2, perPage: 1, items: [{ event_id: 1 }] }) },
+      { status: 500, body: { error: 'boom' } },
+    ]);
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    await expect(c.myEvents()).rejects.toThrow(ContractError);
+  });
+
+  it('passes a non-envelope payload through untouched', async () => {
+    const { http, cap } = makeHttp({ body: mcpText([{ id: 1 }]) });
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    const r = await c.myEvents();
+    expect(r).toEqual([{ id: 1 }]);
+    expect(cap.posts).toHaveLength(1);
+  });
+});
+
+describe('myJobs() — jobs envelope', () => {
+  it('dedups hire schedules by id (not event_id)', async () => {
+    const { http } = makeHttp({
+      body: jobsPage({ page: 1, total: 2, perPage: 50, items: [{ id: 7 }, { id: 8 }] }),
+    });
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    const r = await c.myJobs();
+    expect((r.data as { id: number }[]).map((j) => j.id)).toEqual([7, 8]);
+    expect((r.jobs as { id: number }[]).map((j) => j.id)).toEqual([7, 8]);
+  });
+});
+
 // ── contract events pagination ────────────────────────────────────
 //
 // `get-contract-events` is a Laravel paginator defaulting to per_page=50.
