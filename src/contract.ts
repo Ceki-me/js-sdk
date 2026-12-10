@@ -402,6 +402,39 @@ export type TasksResult = {
 /** How many `get-contract-events` pages `{all: true}` fetches in flight. */
 export const TASKS_PAGE_CONCURRENCY = 5;
 
+/** Options for the `jobs`-envelope feeds (`myEvents()` / `myJobs()`).
+ *
+ *  Both always walk every page — the backend gives no `last_page`, so a
+ *  partial read would be indistinguishable from a complete one. These
+ *  only tune the walk.
+ */
+export type EnvelopeOptions = {
+  /** 1-based page to start from. Defaults to 1. */
+  page?: number;
+  /** Page size passed to the backend. Defaults to its own 50. */
+  perPage?: number;
+  /** Hard cap on pages walked. Defaults to 200. */
+  maxPages?: number;
+};
+
+/** Result of a `jobs`-envelope feed.
+ *
+ *  The list is present under BOTH the domain key (`jobs`) and `data` —
+ *  `jobs` keeps the payload self-describing, `data` gives the shape the
+ *  rest of the client uses. `total` is the backend's own count of
+ *  matching rows, which can exceed `data.length` only when the backend
+ *  stops early; the walk always runs to the end.
+ */
+export type MyFeedResult = {
+  data: unknown[];
+  jobs: unknown[];
+  current_page: number;
+  last_page: number;
+  per_page: number;
+  total: number;
+  [key: string]: unknown;
+};
+
 /** True when a tool result looks like a Laravel paginator. */
 export function isPaginated(value: unknown): value is TasksResult {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -631,13 +664,129 @@ export class ContractClient {
     };
   }
 
+  /** Follow a `jobs`-style envelope to the end and merge it.
+   *
+   * `get-my-events` and `get-my-jobs` differ from `get-contract-events`:
+   * their list arrives under a domain key (`jobs`), and the envelope
+   * carries **no `last_page`** — only `current_page` / `per_page` /
+   * `total`. Pagination is therefore driven off `total` when `last_page`
+   * is missing.
+   *
+   * The merged list is written back under **both** keys: `jobs` keeps
+   * the response self-describing, `data` gives the uniform shape
+   * callers expect from the rest of this client.
+   *
+   * Items are deduped by the tool's own id key — `event_id` for events,
+   * `id` for hire schedules; the two differ, so it is a parameter rather
+   * than a guess.
+   * @internal
+   */
+  private async _collectEnvelopePages(
+    tool: string,
+    opts: {
+      listKey: string;
+      idKey: string;
+      page?: number;
+      perPage?: number;
+      maxPages?: number;
+    },
+  ): Promise<MyFeedResult> {
+    const base = cleanArgs({
+      page: opts.page,
+      perPage: opts.perPage,
+    }) as Record<string, unknown>;
+
+    const first = (await this.call(tool, base)) as Record<string, unknown>;
+    if (!first || typeof first !== 'object' || Array.isArray(first)) {
+      return first as unknown as MyFeedResult;
+    }
+
+    const readList = (payload: Record<string, unknown>): unknown[] | null => {
+      const fromDomain = payload[opts.listKey];
+      if (Array.isArray(fromDomain)) return fromDomain;
+      const fromData = payload['data'];
+      return Array.isArray(fromData) ? fromData : null;
+    };
+
+    const items = readList(first);
+    if (!items) return first as unknown as MyFeedResult;
+
+    const perPage = Number(first['per_page']) || 50;
+    const page = Number(first['current_page']) || 1;
+    const total = Number(first['total']);
+    const wireLast = Number(first['last_page']);
+
+    // last_page is absent on this wire; derive it from total.
+    let lastPage =
+      Number.isFinite(wireLast) && wireLast >= page
+        ? wireLast
+        : Number.isFinite(total) && total > 0
+          ? Math.ceil(total / perPage)
+          : page;
+
+    const seen = new Map<unknown, unknown>();
+    const absorb = (list: unknown[]): void => {
+      for (const e of list) {
+        const eid =
+          e && typeof e === 'object'
+            ? (e as Record<string, unknown>)[opts.idKey]
+            : undefined;
+        if (eid === undefined || eid === null) seen.set(Symbol('id-less'), e);
+        else seen.set(eid, e);
+      }
+    };
+    absorb(items);
+
+    let cur = page;
+    const cap = opts.maxPages ?? 200;
+    while (cur < lastPage && cur < cap) {
+      cur += 1;
+      const next = (await this.call(tool, { ...base, page: cur })) as Record<string, unknown>;
+      if (!next || typeof next !== 'object') break;
+      const chunk = readList(next);
+      if (!chunk) break;
+      absorb(chunk);
+
+      const nextTotal = Number(next['total']);
+      const nextWireLast = Number(next['last_page']);
+      if (Number.isFinite(nextWireLast) && nextWireLast > lastPage) {
+        lastPage = nextWireLast;
+      } else if (Number.isFinite(nextTotal) && nextTotal > 0) {
+        // the feed grew mid-walk — recompute against the new total
+        lastPage = Math.max(lastPage, Math.ceil(nextTotal / perPage));
+      }
+    }
+
+    const merged = [...seen.values()];
+    return {
+      ...first,
+      [opts.listKey]: merged,
+      data: merged,
+      current_page: 1,
+      last_page: 1,
+      per_page: merged.length,
+      total:
+        Number.isFinite(total) && total > 0 ? total : merged.length,
+    } as MyFeedResult;
+  }
+
   /** Contract events assigned to me — the agent's plate feed.
    *
    * Calls `get-my-events` (formerly `get-my-jobs`; backend renamed
    * the wire tool when the listings feed reclaimed `get-my-jobs`).
+   *
+   * Auto-paginates ALL pages. The wire payload lists events under `jobs`
+   * (identified by `event_id`) and omits `last_page` — see
+   * {@link _collectEnvelopePages}.
    */
-  async myEvents(): Promise<unknown> {
-    return this.call(TOOL_MAP['my-events'], {});
+  async myEvents(opts: EnvelopeOptions = {}): Promise<MyFeedResult> {
+    return this._collectEnvelopePages(TOOL_MAP['my-events'], {
+      listKey: 'jobs',
+      idKey: 'event_id',
+      page: opts.page,
+      perPage: opts.perPage,
+      maxPages: opts.maxPages,
+    });
   }
 
   /** Escalate to a human up the event→parent→contract→schedule chain.
@@ -668,9 +817,18 @@ export class ContractClient {
    * Calls `get-my-jobs` (the wire name was reused for this semantic
    * after the backend swap; previously this method returned contract
    * events — use `myEvents()` for that now).
+   *
+   * Auto-paginates ALL pages. The wire payload lists schedules under
+   * `jobs` (identified by `id`) and omits `last_page`.
    */
-  async myJobs(): Promise<unknown> {
-    return this.call(TOOL_MAP['my-jobs'], {});
+  async myJobs(opts: EnvelopeOptions = {}): Promise<MyFeedResult> {
+    return this._collectEnvelopePages(TOOL_MAP['my-jobs'], {
+      listKey: 'jobs',
+      idKey: 'id',
+      page: opts.page,
+      perPage: opts.perPage,
+      maxPages: opts.maxPages,
+    });
   }
 
   async task(eventId: number): Promise<unknown> {
