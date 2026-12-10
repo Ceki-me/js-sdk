@@ -9,6 +9,7 @@ import {
   contractIdsFromEnv,
   ROLE_REVIEWER,
   ROLE_QA,
+  TASKS_PAGE_CONCURRENCY,
   type HttpClient,
   type HttpResponse,
 } from '../src/contract.js';
@@ -558,6 +559,278 @@ describe('myEvents() / myJobs() wire-name swap', () => {
     const body = lastBody(cap);
     expect((body.params as Record<string, unknown>).name).toBe('get-my-jobs');
     expect(lastArgs(cap)).toEqual({});
+  });
+});
+
+// ── contract events pagination ────────────────────────────────────
+//
+// `get-contract-events` is a Laravel paginator defaulting to per_page=50.
+// The SDK default must stay "one page" (historical behaviour); `all: true`
+// walks every page, merges and dedups by event id.
+//
+// Wire key is `perPage` (camelCase) — the backend silently ignores
+// `per_page` and answers with the default 50.
+
+/** Laravel-style paginator payload for one page. */
+function pagePayload(opts: {
+  page: number;
+  lastPage: number;
+  perPage?: number;
+  total?: number;
+  ids: number[];
+}) {
+  const perPage = opts.perPage ?? 50;
+  return mcpText({
+    current_page: opts.page,
+    data: opts.ids.map((id) => ({ id, label: `ev-${id}` })),
+    last_page: opts.lastPage,
+    per_page: perPage,
+    total: opts.total ?? 0,
+    next_page_url:
+      opts.page < opts.lastPage ? `http://x/mcp/agent?page=${opts.page + 1}` : null,
+  });
+}
+
+describe('tasks() — single page (backward compatible default)', () => {
+  it('sends only contract_id when called with no opts', async () => {
+    const { http, cap } = makeHttp({ body: pagePayload({ page: 1, lastPage: 5, ids: [1, 2] }) });
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    await c.tasks(47);
+    expect(lastArgs(cap)).toEqual({ contract_id: 47 });
+    expect(cap.posts).toHaveLength(1);
+  });
+
+  it('exposes total / last_page / per_page to the caller', async () => {
+    const { http } = makeHttp({
+      body: pagePayload({ page: 1, lastPage: 5, total: 235, ids: [1, 2, 3] }),
+    });
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    const r = await c.tasks(47);
+    expect(r.total).toBe(235);
+    expect(r.last_page).toBe(5);
+    expect(r.per_page).toBe(50);
+    expect(r.current_page).toBe(1);
+    expect(r.data).toHaveLength(3);
+  });
+
+  it('forwards page and perPage (camelCase on the wire)', async () => {
+    const { http, cap } = makeHttp({ body: pagePayload({ page: 2, lastPage: 3, perPage: 100, ids: [9] }) });
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    await c.tasks(47, { page: 2, perPage: 100 });
+    expect(lastArgs(cap)).toEqual({ contract_id: 47, page: 2, perPage: 100 });
+    expect(cap.posts).toHaveLength(1);
+    // the snake_case spelling is silently ignored by the backend — never emit it
+    expect(lastArgs(cap)).not.toHaveProperty('per_page');
+  });
+
+  it('does not traverse when all is not requested', async () => {
+    const { http, cap } = makeHttp({ body: pagePayload({ page: 1, lastPage: 5, ids: [1] }) });
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    await c.tasks(47, { perPage: 100 });
+    expect(cap.posts).toHaveLength(1);
+  });
+});
+
+describe('tasks({all:true}) — full traversal', () => {
+  it('walks every page and returns the union', async () => {
+    // pages overlap on purpose: 3 is reachable from both page 2 and page 3
+    const { http, cap } = makeHttp([
+      { body: pagePayload({ page: 1, lastPage: 3, ids: [10, 9, 8] }) },
+      { body: pagePayload({ page: 2, lastPage: 3, ids: [8, 7, 6] }) },
+      { body: pagePayload({ page: 3, lastPage: 3, ids: [6, 5, 4] }) },
+    ]);
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    const r = await c.tasks(47, { all: true });
+    expect(cap.posts).toHaveLength(3);
+    expect(r.data.map((e) => (e as { id: number }).id)).toEqual([10, 9, 8, 7, 6, 5, 4]);
+    expect(r.per_page).toBe(7); // reported as the returned set size
+    expect(r.current_page).toBe(1);
+  });
+
+  it('dedups by id across pages (backend pages over a moving ordering)', async () => {
+    const { http } = makeHttp([
+      { body: pagePayload({ page: 1, lastPage: 2, ids: [1, 2, 3] }) },
+      { body: pagePayload({ page: 2, lastPage: 2, ids: [2, 3, 4] }) },
+    ]);
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    const r = await c.tasks(47, { all: true });
+    const ids = r.data.map((e) => (e as { id: number }).id);
+    expect(ids).toEqual([1, 2, 3, 4]);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('passes perPage through to every page request', async () => {
+    const { http, cap } = makeHttp([
+      { body: pagePayload({ page: 1, lastPage: 2, perPage: 100, ids: [1] }) },
+      { body: pagePayload({ page: 2, lastPage: 2, perPage: 100, ids: [2] }) },
+    ]);
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    await c.tasks(47, { all: true, perPage: 100 });
+    expect(cap.posts).toHaveLength(2);
+    for (const post of cap.posts) {
+      const args = JSON.parse(post.body).params.arguments;
+      expect(args.perPage).toBe(100);
+      expect(args.contract_id).toBe(47);
+    }
+  });
+
+  it('single-page contract makes exactly one request', async () => {
+    const { http, cap } = makeHttp({ body: pagePayload({ page: 1, lastPage: 1, ids: [1, 2] }) });
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    const r = await c.tasks(47, { all: true });
+    expect(cap.posts).toHaveLength(1);
+    expect(r.data).toHaveLength(2);
+  });
+
+  it('fetches pages in concurrent batches', async () => {
+    // 6 pages → first request sequential, then 5 in one batch
+    let inFlight = 0;
+    let peak = 0;
+    const payloads = Array.from({ length: 6 }, (_, i) => ({
+      body: pagePayload({ page: i + 1, lastPage: 6, ids: [(i + 1) * 100] }),
+    }));
+    const seq = payloads.slice();
+    const http: HttpClient = {
+      async post() {
+        inFlight++;
+        peak = Math.max(peak, inFlight);
+        await new Promise((r) => setTimeout(r, 1));
+        inFlight--;
+        const p = seq.shift()!;
+        return {
+          status: 200,
+          text: async () => JSON.stringify(p.body),
+          json: async () => p.body,
+        };
+      },
+      async get() {
+        throw new Error('unexpected GET');
+      },
+    };
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    const r = await c.tasks(47, { all: true });
+    expect(r.data).toHaveLength(6);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(TASKS_PAGE_CONCURRENCY);
+  });
+
+  it('honours maxPages and flags the result truncated', async () => {
+    const { http, cap } = makeHttp({ body: pagePayload({ page: 1, lastPage: 50, ids: [1] }) });
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    const r = await c.tasks(47, { all: true, maxPages: 3 });
+    expect(cap.posts).toHaveLength(3);
+    expect(r.truncated).toBe(true);
+    expect(r.last_page).toBe(50);
+  });
+
+  it('propagates a failed page instead of returning a silent partial set', async () => {
+    const { http } = makeHttp([
+      { body: pagePayload({ page: 1, lastPage: 2, ids: [1] }) },
+      { status: 500, body: { error: 'boom' } },
+    ]);
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    await expect(c.tasks(47, { all: true })).rejects.toThrow(ContractError);
+  });
+
+  it('returns non-paginated payloads untouched', async () => {
+    const { http, cap } = makeHttp({ body: mcpText([{ id: 1 }]) });
+    const c = new ContractClient({ endpoint: 'http://x/mcp/agent', token: 't', http });
+    const r = await c.tasks(47, { all: true });
+    expect(r).toEqual([{ id: 1 }]);
+    expect(cap.posts).toHaveLength(1);
+  });
+});
+
+describe('CLI: contract tasks pagination flags', () => {
+  type Call = { cid: number; opts: Record<string, unknown> };
+  let calls: Call[];
+
+  function fakeClient(): ContractClient {
+    return {
+      async tasks(cid: number, opts: Record<string, unknown> = {}) {
+        calls.push({ cid, opts });
+        return {
+          data: [{ id: 1 }],
+          current_page: 1,
+          last_page: 1,
+          per_page: 50,
+          total: 1,
+        };
+      },
+    } as unknown as ContractClient;
+  }
+
+  beforeEach(() => {
+    calls = [];
+    _setContractClientFactory(fakeClient);
+    // swallow the "--- contract N ---" banners and the JSON dump
+    vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  });
+
+  afterEach(() => {
+    _resetContractClientFactory();
+    vi.restoreAllMocks();
+  });
+
+  it('no flags → one page (all:false, no page)', async () => {
+    expect(await cmdContract(['tasks', '47'])).toBe(0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cid).toBe(47);
+    expect(calls[0].opts.all).toBe(false);
+    expect(calls[0].opts.page).toBeUndefined();
+  });
+
+  it('--page N forwards the page', async () => {
+    expect(await cmdContract(['tasks', '47', '--page', '3'])).toBe(0);
+    expect(calls[0].opts).toMatchObject({ page: 3, all: false });
+  });
+
+  it('--per-page N forwards perPage', async () => {
+    expect(await cmdContract(['tasks', '47', '--per-page', '100'])).toBe(0);
+    expect(calls[0].opts).toMatchObject({ perPage: 100 });
+  });
+
+  it('--all sets all:true', async () => {
+    expect(await cmdContract(['tasks', '47', '--all'])).toBe(0);
+    expect(calls[0].opts).toMatchObject({ all: true });
+  });
+
+  it('--all --max-pages N forwards the cap', async () => {
+    expect(await cmdContract(['tasks', '47', '--all', '--max-pages', '7'])).toBe(0);
+    expect(calls[0].opts).toMatchObject({ all: true, maxPages: 7 });
+  });
+
+  it('--per-page above the backend limit is rejected client-side', async () => {
+    expect(await cmdContract(['tasks', '47', '--per-page', '101'])).toBe(1);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('--per-page 0 is rejected client-side', async () => {
+    expect(await cmdContract(['tasks', '47', '--per-page', '0'])).toBe(1);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('--page 0 is rejected client-side', async () => {
+    expect(await cmdContract(['tasks', '47', '--page', '0'])).toBe(1);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('--all together with --page is rejected', async () => {
+    expect(await cmdContract(['tasks', '47', '--all', '--page', '2'])).toBe(1);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('non-numeric --page is rejected', async () => {
+    expect(await cmdContract(['tasks', '47', '--page', 'abc'])).toBe(1);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('iterates every contract from CEKI_CONTRACT_IDS with the same opts', async () => {
+    process.env.CEKI_CONTRACT_IDS = '47,51';
+    expect(await cmdContract(['tasks', '--all'])).toBe(0);
+    expect(calls.map((c) => c.cid)).toEqual([47, 51]);
+    for (const c of calls) expect(c.opts).toMatchObject({ all: true });
   });
 });
 
