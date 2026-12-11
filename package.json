@@ -58,6 +58,5 @@
   },
   "optionalDependencies": {
     "@vexralabs/zerodom": "^0.1.5"
-  },
-  "packageManager": "npm@11.9.0"
+  }
 }
