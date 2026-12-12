@@ -386,6 +386,32 @@ without it; `page()`/`act()` throw a clear error until it's installed, and
 | `stop SID` | End a session |
 | `wait SID` | Block until the session ends |
 
+#### Daemon
+
+The CLI routes through a background daemon so sessions survive between
+commands. It is a long-lived process, so it keeps the SDK build it started
+with — upgrading the package does not reach it.
+
+| Command | Description |
+|---|---|
+| `daemon start` | Start the daemon (HTTP IPC on `127.0.0.1:18777`) |
+| `daemon stop` | Stop it |
+| `daemon restart` | Restart it, picking up the installed SDK version |
+| `daemon status` | Print `pid`, the daemon's `version`, the CLI's `cli_version`, `stale`, and live `sessions` |
+
+After an upgrade the daemon is restarted automatically: when the CLI finds a
+daemon running a different version, it checks `/health` for live sessions and
+restarts only when the daemon holds none. If sessions are in flight it warns
+and leaves the old build running — a rental is not interrupted by an upgrade.
+A restart preserves the daemon's own environment and working directory: its
+agent token and rent schedules are inherited from the process being replaced,
+never from the shell that ran the command. If that environment cannot be read,
+the restart is refused rather than silently re-homing the daemon onto whichever
+account happened to invoke it.
+
+Set `CEKI_DAEMON_NO_AUTOUPDATE=1` to manage the daemon yourself. Daemons older
+than this feature report no version at all, which also counts as stale.
+
 #### Browser control
 
 | Command | Description |
