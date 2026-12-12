@@ -19,9 +19,12 @@ const VERSION = '1.0.0';
 
 /** Resolve the API key the same way the rest of the CLI does. */
 function resolveApiKey(): string {
-  const key = process.env.CEKI_API_KEY ?? process.env.CEKI_TOKEN;
+  const key = process.env.CEKI_AGENT_TOKEN ?? process.env.CEKI_API_KEY ?? process.env.CEKI_TOKEN;
   if (!key) {
-    throw new Error('CEKI_API_KEY (or CEKI_TOKEN) not set — MCP server cannot authenticate');
+    throw new Error(
+      'CEKI_AGENT_TOKEN (or CEKI_API_KEY / CEKI_TOKEN) not set — ' +
+      'MCP server cannot authenticate',
+    );
   }
   return key;
 }

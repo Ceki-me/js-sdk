@@ -129,21 +129,12 @@ describe('navigate() page body', () => {
   it('navigates successfully even when the graph cannot be built', async () => {
     // Page blanks its body → outerHTML read yields nothing. The navigation
     // itself succeeded, so the caller must get ok + a warning, never a throw.
-    const origSend = ws.send.bind(ws);
-    vi.spyOn(ws, 'send').mockImplementation((data: string) => {
-      origSend(data);
-      const msg = JSON.parse(data);
-      if (msg.type !== 'cdp') return;
-      let result: unknown = {};
-      if (msg.method === 'Page.navigate') result = { url: 'https://example.com/', frameId: 'F1' };
-      else if (msg.method === 'Runtime.evaluate') {
-        const expr = String((msg.params as Record<string, unknown>).expression ?? '');
-        if (expr.includes('readyState')) result = { result: { value: { rs: 'complete' } } };
-        else result = { result: { value: '' } };
-      }
-      queueMicrotask(() => {
-        ws.receive({ type: 'cdp_response', session_id: browser.sessionId, id: msg.id, result });
-      });
+    respondWith((msg) => {
+      const expr = String((msg.params as Record<string, unknown>).expression ?? '');
+      if (msg.method === 'Page.navigate') return { url: 'https://example.com/', frameId: 'F1' };
+      if (expr.includes('readyState')) return { result: { value: { rs: 'complete' } } };
+      if (expr.includes('location.href')) return { result: { value: 'https://example.com/' } };
+      return { result: { value: '' } };
     });
 
     const result = await settle(browser.navigate('https://example.com/'));
@@ -151,5 +142,109 @@ describe('navigate() page body', () => {
     expect(result.frameId).toBe('F1');
     expect(typeof result.warning).toBe('string');
     expect(result.nodes).toBeUndefined();
+  });
+});
+
+/** Reply to each CDP command with whatever `handler` returns for it. */
+function respondWith(handler: (msg: Record<string, unknown>) => unknown): void {
+  const origSend = ws.send.bind(ws);
+  vi.spyOn(ws, 'send').mockImplementation((data: string) => {
+    origSend(data);
+    const msg = JSON.parse(data);
+    if (msg.type !== 'cdp') return;
+    const result = handler(msg);
+    queueMicrotask(() => {
+      ws.receive({ type: 'cdp_response', session_id: browser.sessionId, id: msg.id, result });
+    });
+  });
+}
+
+describe('navigate() reports the real outcome', () => {
+  it('ok: false + errorText when the navigation fails', async () => {
+    respondWith((msg) => {
+      const expr = String((msg.params as Record<string, unknown>).expression ?? '');
+      if (msg.method === 'Page.navigate') {
+        return { errorText: 'net::ERR_NAME_NOT_RESOLVED', frameId: 'F1' };
+      }
+      if (expr.includes('readyState')) return { result: { value: { rs: 'complete' } } };
+      // A failed navigation leaves the tab on the browser's error page.
+      return { result: { value: 'chrome-error://chromewebdata/' } };
+    });
+
+    const result = await settle(browser.navigate('https://no-such-host.invalid/'));
+
+    expect(result.ok).toBe(false);
+    expect(result.errorText).toBe('net::ERR_NAME_NOT_RESOLVED');
+    // The tab's real location — not the URL that was requested.
+    expect(result.url).toBe('chrome-error://chromewebdata/');
+    // Nothing to parse on an error page.
+    expect(result.nodes).toBeUndefined();
+  });
+
+  it('ok: false when Chrome reports no errorText but lands on an error page', async () => {
+    respondWith((msg) => {
+      const expr = String((msg.params as Record<string, unknown>).expression ?? '');
+      if (msg.method === 'Page.navigate') return { frameId: 'F1' };
+      if (expr.includes('readyState')) return { result: { value: { rs: 'complete' } } };
+      return { result: { value: 'chrome-error://chromewebdata/' } };
+    });
+
+    const result = await settle(browser.navigate('https://no-such-host.invalid/'));
+    expect(result.ok).toBe(false);
+  });
+
+  it('url is the post-redirect location, not the requested one', async () => {
+    respondWith((msg) => {
+      const expr = String((msg.params as Record<string, unknown>).expression ?? '');
+      if (msg.method === 'Page.navigate') {
+        return { url: 'http://wikipedia.org/', frameId: 'F1' };
+      }
+      if (expr.includes('readyState')) return { result: { value: { rs: 'complete' } } };
+      if (expr.includes('location.href')) return { result: { value: 'https://www.wikipedia.org/' } };
+      return { result: { value: PAGE_HTML } };
+    });
+
+    const result = await settle(browser.navigate('http://wikipedia.org/'));
+
+    expect(result.ok).toBe(true);
+    expect(result.url).toBe('https://www.wikipedia.org/');
+    // The graph must describe the same document the URL points at.
+    expect(result.compact).toContain('PAGE: Example | https://www.wikipedia.org/');
+  });
+});
+
+describe('navigate() tolerates the nested P2P envelope', () => {
+  it('reads values from { result: { result: { value } } }', async () => {
+    respondWith((msg) => {
+      const expr = String((msg.params as Record<string, unknown>).expression ?? '');
+      if (msg.method === "Page.navigate") return { result: { url: "https://example.com/", frameId: "F1" } };
+      if (expr.includes('readyState')) return { result: { result: { value: { rs: 'complete' } } } };
+      if (expr.includes('location.href')) return { result: { result: { value: 'https://example.com/' } } };
+      return { result: { result: { value: PAGE_HTML } } };
+    });
+
+    const result = await settle(browser.navigate('https://example.com/'));
+
+    expect(result.ok).toBe(true);
+    expect(result.url).toBe('https://example.com/');
+    expect(typeof result.compact).toBe('string');
+    expect(result.compact).toContain('Search');
+  });
+
+  it('loses neither errorText nor ok on the nested envelope', async () => {
+    respondWith((msg) => {
+      const expr = String((msg.params as Record<string, unknown>).expression ?? '');
+      if (msg.method === 'Page.navigate') {
+        return { result: { errorText: 'net::ERR_NAME_NOT_RESOLVED', frameId: 'F1' } };
+      }
+      if (expr.includes('readyState')) return { result: { result: { value: { rs: 'complete' } } } };
+      return { result: { result: { value: 'chrome-error://chromewebdata/' } } };
+    });
+
+    const result = await settle(browser.navigate('https://no-such-host.invalid/'));
+
+    expect(result.ok).toBe(false);
+    expect(result.errorText).toBe('net::ERR_NAME_NOT_RESOLVED');
+    expect(result.url).toBe('chrome-error://chromewebdata/');
   });
 });

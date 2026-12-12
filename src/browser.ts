@@ -52,6 +52,28 @@ interface PendingCdp {
 export const TYPE_PASTE_MIN_CHARS = 500;
 export const TYPE_PASTE_PROBABILITY = 0.625;
 
+/**
+ * Unwrap a `Runtime.evaluate` reply to its `{ value, exceptionDetails }` body.
+ *
+ * Deployed extension versions differ in what they put on the wire: the plain
+ * CDP shape (`{ result: { value } }`) and a P2P DataChannel variant that wraps
+ * the SW response one level deeper (`{ result: { result: { value } } }`).
+ * Reading only the first form silently yields `undefined` on the second — the
+ * bug that made a failed navigation indistinguishable from a successful one.
+ */
+function _unwrapEvaluate(resp: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
+  if (!resp || typeof resp !== 'object') return null;
+  const first = resp.result as Record<string, unknown> | undefined;
+  // No `result` key at all: some extension paths already hand back the body.
+  if (!first || typeof first !== 'object') return resp;
+  const nested = first.result as Record<string, unknown> | undefined;
+  if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+    // Nested form: the outer body carries only the inner envelope.
+    return nested;
+  }
+  return first;
+}
+
 type EventHandler = (method: string, params: Record<string, unknown>) => void;
 type TabHandler = (url: string) => void;
 type VoidHandler = () => void;
@@ -245,6 +267,15 @@ export class Browser {
    * caller gets the page's actionable content in one call — no second round
    * trip, and no raw `<html>/<head>` boilerplate in the result.
    *
+   * `ok` reports whether the navigation actually landed: `Page.navigate` can
+   * fail with `errorText` (`net::ERR_NAME_NOT_RESOLVED`) while still resolving,
+   * and a failed navigation leaves the tab on `chrome-error://chromewebdata/`.
+   * Both are checked, so `ok: false` always means the requested page did not
+   * load. `url` is the document's real `location.href` after redirects, not the
+   * URL that was asked for — a `http://wikipedia.org/` request lands on
+   * `https://www.wikipedia.org/`, and downstream parsing depends on knowing
+   * which one the graph describes.
+   *
    * Pass `content: false` to keep the old `{url, frameId}` shape (and skip the
    * parse) — useful when the caller navigates several times and only reads the
    * graph once. Without the optional `@vexralabs/zerodom` package the
@@ -258,21 +289,39 @@ export class Browser {
   ): Promise<Record<string, unknown>> {
     const h = this._humanizeForCall(opts?.human);
     if (h) await h.before('navigate');
-    const result = await this.send({ method: 'Page.navigate', params: { url } }, timeout) as Record<string, unknown>;
+    const raw = await this.send({ method: 'Page.navigate', params: { url } }, timeout) as Record<string, unknown>;
     if (h) await h.after('navigate');
 
-    const finalUrl = String(result?.url ?? url);
-    const nav: Record<string, unknown> = {
-      ok: true,
-      url: finalUrl,
-      frameId: result?.frameId ? String(result.frameId) : undefined,
-    };
-    if (opts?.content === false) return nav;
+    // The P2P DataChannel path nests the SW reply one level deeper here too.
+    const result = _unwrapEvaluate(raw) ?? {};
 
+    const nav: Record<string, unknown> = {
+      ok: !result.errorText,
+      frameId: result.frameId ? String(result.frameId) : undefined,
+    };
+    if (result.errorText) nav.errorText = String(result.errorText);
+
+    // content: false buys the old cheap round trip — no load wait, no parse.
+    if (opts?.content === false) {
+      nav.url = String(result.url ?? url);
+      return nav;
+    }
+
+    // The tab's real location, after redirects. Chrome leaves it on
+    // chrome-error://chromewebdata/ when the navigation failed.
     await this._waitForLoad();
+    const landedUrl = await this._currentLocation(timeout);
+    const isErrorPage = landedUrl.startsWith('chrome-error://');
+    if (isErrorPage) nav.ok = false;
+
+    nav.url = landedUrl || String(result.url ?? url);
+    if (isErrorPage) return nav;
+
     try {
-      const graph = await this._graphPayload({ url: finalUrl, viewportOnly: opts?.viewportOnly, timeout });
-      return { ...graph, ...nav, url: graph.url || finalUrl };
+      const graph = await this._graphPayload({ url: nav.url as string, viewportOnly: opts?.viewportOnly, timeout });
+      // nav wins: it carries the live location.href, while the graph's url is
+      // whatever was passed in for the parse header.
+      return { ...graph, ...nav };
     } catch (e) {
       // The page did load — a missing optional dependency or a page that
       // blanks its body must never turn a successful navigation into an error.
@@ -332,7 +381,7 @@ export class Browser {
       method: 'Runtime.evaluate',
       params: { expression, returnByValue: true },
     }, timeout) as Record<string, unknown>;
-    return (resp?.result as Record<string, unknown>)?.value;
+    return _unwrapEvaluate(resp)?.value;
   }
 
   /**
@@ -575,8 +624,7 @@ export class Browser {
       method: 'Runtime.evaluate',
       params: { expression: 'document.documentElement.outerHTML', returnByValue: true },
     }, timeout) as Record<string, unknown>;
-    const result = (resp?.result ?? {}) as Record<string, unknown>;
-    const value = result.value;
+    const value = _unwrapEvaluate(resp)?.value;
     if (typeof value !== 'string' || !value) {
       throw new Error('page: Runtime.evaluate returned no outerHTML');
     }
@@ -726,7 +774,7 @@ export class Browser {
         method: 'Runtime.evaluate',
         params: { expression: 'location.href', returnByValue: true },
       }, timeout) as Record<string, unknown>;
-      const v = (resp?.result as Record<string, unknown>)?.value;
+      const v = _unwrapEvaluate(resp)?.value;
       return typeof v === 'string' ? v : '';
     } catch {
       return '';
