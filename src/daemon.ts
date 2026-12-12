@@ -54,6 +54,8 @@ export interface DaemonHealth {
   version?: string;
   /** Live rentals held by the daemon; absent on pre-upgrade daemons. */
   sessions?: number;
+  /** Owning SDK ('node' | 'python'); absent on pre-upgrade daemons. */
+  runtime?: string;
 }
 
 /** Resolve the daemon port from env (default 18777). */
@@ -272,6 +274,12 @@ export class DaemonServer {
           // Live rentals held by this daemon. Callers that restart it on a
           // version change use this to avoid killing sessions in flight.
           sessions: this._sessions.size,
+          // Which SDK owns this daemon. Both SDKs serve the same port with the
+          // same /health shape, so a caller about to restart it must know which
+          // language the replacement has to be written in — otherwise node
+          // restarts a python daemon as a node one (or the reverse) and changes
+          // the implementation under the operator.
+          runtime: 'node',
         });
         return;
       }

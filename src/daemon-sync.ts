@@ -63,6 +63,26 @@ export async function syncDaemonVersion(opts: {
 
   if (running === wanted && running !== null) return true;
 
+  // Both SDKs serve the same port with the same /health shape. Restarting a
+  // daemon written in the other language would swap the implementation under
+  // the operator's feet — same port, different program, and the way back is
+  // the other SDK. Leave it to its owner.
+  //
+  // A missing `runtime` is NOT "ours by default": daemons predating this field
+  // answer without it, and guessing wrong restarts a python daemon as a node
+  // one. Cannot prove ownership → do not touch it; `ceki daemon restart` still
+  // works when an operator means it explicitly.
+  if (health.runtime !== 'node') {
+    if (!opts.quiet) {
+      const who = health.runtime ? `the ${health.runtime} SDK` : 'another SDK';
+      process.stderr.write(
+        `daemon is running ${running ?? 'an unknown build'} from ${who} — ` +
+        'not restarting it from the node CLI. Run `ceki daemon restart` if you mean it.\n',
+      );
+    }
+    return false;
+  }
+
   // A daemon that reports no session count cannot prove it is idle, and
   // restarting would end somebody's rental. Refuse before touching anything.
   if (typeof health.sessions !== 'number' || health.sessions > 0) {
