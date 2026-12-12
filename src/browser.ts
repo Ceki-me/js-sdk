@@ -52,6 +52,28 @@ interface PendingCdp {
 export const TYPE_PASTE_MIN_CHARS = 500;
 export const TYPE_PASTE_PROBABILITY = 0.625;
 
+/**
+ * Unwrap a `Runtime.evaluate` reply to its `{ value, exceptionDetails }` body.
+ *
+ * Deployed extension versions differ in what they put on the wire: the plain
+ * CDP shape (`{ result: { value } }`) and a P2P DataChannel variant that wraps
+ * the SW response one level deeper (`{ result: { result: { value } } }`).
+ * Reading only the first form silently yields `undefined` on the second — the
+ * bug that made a failed navigation indistinguishable from a successful one.
+ */
+function _unwrapEvaluate(resp: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
+  if (!resp || typeof resp !== 'object') return null;
+  const first = resp.result as Record<string, unknown> | undefined;
+  // No `result` key at all: some extension paths already hand back the body.
+  if (!first || typeof first !== 'object') return resp;
+  const nested = first.result as Record<string, unknown> | undefined;
+  if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+    // Nested form: the outer body carries only the inner envelope.
+    return nested;
+  }
+  return first;
+}
+
 type EventHandler = (method: string, params: Record<string, unknown>) => void;
 type TabHandler = (url: string) => void;
 type VoidHandler = () => void;
@@ -236,14 +258,166 @@ export class Browser {
     return this._humanizer;
   }
 
-  async navigate(url: string, timeout = 30000, opts?: { human?: boolean }): Promise<{ url: string; frameId?: string }> {
+  /**
+   * Navigate the active tab, then return the page body as a zerodom graph.
+   *
+   * `Page.navigate` only *starts* a navigation, so the raw HTML read right
+   * after it is either the previous document or a half-built one. Waiting for
+   * the new document and handing it to the same parser `page()` uses means a
+   * caller gets the page's actionable content in one call — no second round
+   * trip, and no raw `<html>/<head>` boilerplate in the result.
+   *
+   * `ok` reports whether the navigation actually landed: `Page.navigate` can
+   * fail with `errorText` (`net::ERR_NAME_NOT_RESOLVED`) while still resolving,
+   * and a failed navigation leaves the tab on `chrome-error://chromewebdata/`.
+   * Both are checked, so `ok: false` always means the requested page did not
+   * load. `url` is the document's real `location.href` after redirects, not the
+   * URL that was asked for — a `http://wikipedia.org/` request lands on
+   * `https://www.wikipedia.org/`, and downstream parsing depends on knowing
+   * which one the graph describes.
+   *
+   * Pass `content: false` to keep the old `{url, frameId}` shape (and skip the
+   * parse) — useful when the caller navigates several times and only reads the
+   * graph once. Without the optional `@vexralabs/zerodom` package the
+   * navigation still succeeds; the result then carries a `warning` instead of
+   * `nodes`/`compact`.
+   */
+  async navigate(
+    url: string,
+    timeout = 30000,
+    opts?: { human?: boolean; content?: boolean; viewportOnly?: boolean },
+  ): Promise<Record<string, unknown>> {
     const h = this._humanizeForCall(opts?.human);
     if (h) await h.before('navigate');
-    const result = await this.send({ method: 'Page.navigate', params: { url } }, timeout) as Record<string, unknown>;
+    const raw = await this.send({ method: 'Page.navigate', params: { url } }, timeout) as Record<string, unknown>;
     if (h) await h.after('navigate');
+
+    // The P2P DataChannel path nests the SW reply one level deeper here too.
+    const result = _unwrapEvaluate(raw) ?? {};
+
+    const nav: Record<string, unknown> = {
+      ok: !result.errorText,
+      frameId: result.frameId ? String(result.frameId) : undefined,
+    };
+    if (result.errorText) nav.errorText = String(result.errorText);
+
+    // content: false buys the old cheap round trip — no load wait, no parse.
+    if (opts?.content === false) {
+      nav.url = String(result.url ?? url);
+      return nav;
+    }
+
+    // The tab's real location, after redirects. Chrome leaves it on
+    // chrome-error://chromewebdata/ when the navigation failed.
+    await this._waitForLoad();
+    const landedUrl = await this._currentLocation(timeout);
+    const isErrorPage = landedUrl.startsWith('chrome-error://');
+    if (isErrorPage) nav.ok = false;
+
+    nav.url = landedUrl || String(result.url ?? url);
+    if (isErrorPage) return nav;
+
+    try {
+      const graph = await this._graphPayload({ url: nav.url as string, viewportOnly: opts?.viewportOnly, timeout });
+      // nav wins: it carries the live location.href, while the graph's url is
+      // whatever was passed in for the parse header.
+      return { ...graph, ...nav };
+    } catch (e) {
+      // The page did load — a missing optional dependency or a page that
+      // blanks its body must never turn a successful navigation into an error.
+      return { ...nav, warning: (e as Error).message };
+    }
+  }
+
+  /**
+   * Wait for the document started by `Page.navigate` to finish loading.
+   *
+   * `Page.navigate` resolves as soon as Chrome accepts the navigation, and a
+   * read at that moment can still see the *previous* document as `complete`.
+   * So a `complete` reading only counts once we have either observed a
+   * non-complete state (the new document started) or seen it three polls in a
+   * row (~450 ms of stability) — which covers both slow and instant loads.
+   * Pages that never fire `load` (long-poll, SPA with a hanging request) just
+   * hit the cap; the graph is best-effort either way.
+   *
+   * The poll interval backs off from 150 ms to 500 ms: every poll is one relay
+   * CDP command, and a flat 150 ms over the full 15 s would spend ~100 of the
+   * 500-per-minute command budget on a page that may never finish loading.
+   */
+  private async _waitForLoad(maxWaitMs = 15000): Promise<void> {
+    const deadline = Date.now() + maxWaitMs;
+    let sawLoading = false;
+    let stableComplete = 0;
+    let interval = 150;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, interval));
+      interval = Math.min(Math.round(interval * 1.4), 500);
+      let state: { rs?: string } | null = null;
+      try {
+        state = await this._evaluateValue(
+          "(function(){return {rs:document.readyState};})()",
+          5000,
+        ) as { rs?: string } | null;
+      } catch {
+        // Execution context destroyed mid-navigation — the new document is on
+        // its way, which is exactly the "loading" signal we want.
+        sawLoading = true;
+        continue;
+      }
+      if (!state || state.rs !== 'complete') {
+        sawLoading = true;
+        stableComplete = 0;
+        continue;
+      }
+      if (sawLoading) return;
+      stableComplete++;
+      if (stableComplete >= 3) return;
+    }
+  }
+
+  /** `Runtime.evaluate` → the JS value (no CDP envelope), for small probes. */
+  private async _evaluateValue(expression: string, timeout = 30000): Promise<unknown> {
+    const resp = await this.send({
+      method: 'Runtime.evaluate',
+      params: { expression, returnByValue: true },
+    }, timeout) as Record<string, unknown>;
+    return _unwrapEvaluate(resp)?.value;
+  }
+
+  /**
+   * Live page → zerodom graph payload (`nodes`, `compact`, url, latency).
+   *
+   * Shared by {@link page} and {@link navigate} so both return the exact same
+   * shape. Throws when zerodom is missing or the page has no HTML.
+   */
+  private async _graphPayload(opts: { url?: string; viewportOnly?: boolean; timeout?: number } = {}): Promise<Record<string, unknown>> {
+    const { url, viewportOnly, timeout = 30000 } = opts;
+    const zd = _loadZerodom();
+    const html = await this._outerHtml(timeout);
+    const graph = zd.parseHtml(html, url ?? 'about:blank', viewportOnly ?? false);
+
+    const compact = graph.toCompactText();
+    let nodes: Record<string, unknown>[] = [];
+    let meta: Record<string, unknown> = {};
+    try {
+      const payload = JSON.parse(graph.toJson()) as Record<string, unknown>;
+      meta = (payload.metadata ?? {}) as Record<string, unknown>;
+      const raw = (payload.nodes ?? []) as Record<string, unknown>[];
+      nodes = raw
+        .filter((n) => n && typeof n.id === 'string')
+        .map((n) => ({
+          id: n.id, type: n.type, role: n.role, label: n.label,
+          selector: n.selector, action: n.action, href: n.href,
+        }));
+    } catch {
+      nodes = [];
+    }
     return {
-      url: String(result?.url ?? url),
-      frameId: result?.frameId ? String(result.frameId) : undefined,
+      ok: true,
+      nodes,
+      compact,
+      url: (meta.url as string) ?? url ?? 'about:blank',
+      parsingLatencyMs: meta.parsing_latency_ms ?? null,
     };
   }
 
@@ -406,15 +580,8 @@ export class Browser {
     if (clip) params.clip = clip;
 
     const result = await this.send({ method: 'Page.captureScreenshot', params }) as Record<string, unknown>;
-    // Defensive: P2P DC path in some extension versions wraps the SW response
-    // inside result.result ({ result: { data } }) instead of flat { data }.
-    // Handle both formats for backward compat with deployed extensions.
-    const nested = (result?.result as Record<string, unknown> | undefined) ?? null;
-    const data = String(
-      (nested !== null && typeof nested.data === 'string')
-        ? nested.data
-        : result?.data ?? '',
-    );
+    // Same P2P DC envelope divergence as everywhere else — see _unwrapEvaluate.
+    const data = String(_unwrapEvaluate(result)?.data ?? '');
 
     // encoding axis: 'png' format returns raw Buffer, 'base64' returns { data }
     if (format === 'png') {
@@ -450,8 +617,7 @@ export class Browser {
       method: 'Runtime.evaluate',
       params: { expression: 'document.documentElement.outerHTML', returnByValue: true },
     }, timeout) as Record<string, unknown>;
-    const result = (resp?.result ?? {}) as Record<string, unknown>;
-    const value = result.value;
+    const value = _unwrapEvaluate(resp)?.value;
     if (typeof value !== 'string' || !value) {
       throw new Error('page: Runtime.evaluate returned no outerHTML');
     }
@@ -466,34 +632,7 @@ export class Browser {
    * with {@link act}. Roughly 60-90% fewer tokens than the raw HTML.
    */
   async page(opts: { url?: string; viewportOnly?: boolean; timeout?: number } = {}): Promise<Record<string, unknown>> {
-    const { url, viewportOnly, timeout = 30000 } = opts;
-    const zd = _loadZerodom();
-    const html = await this._outerHtml(timeout);
-    const graph = zd.parseHtml(html, url ?? 'about:blank', viewportOnly ?? false);
-
-    const compact = graph.toCompactText();
-    let nodes: Record<string, unknown>[] = [];
-    let meta: Record<string, unknown> = {};
-    try {
-      const payload = JSON.parse(graph.toJson()) as Record<string, unknown>;
-      meta = (payload.metadata ?? {}) as Record<string, unknown>;
-      const raw = (payload.nodes ?? []) as Record<string, unknown>[];
-      nodes = raw
-        .filter((n) => n && typeof n.id === 'string')
-        .map((n) => ({
-          id: n.id, type: n.type, role: n.role, label: n.label,
-          selector: n.selector, action: n.action, href: n.href,
-        }));
-    } catch {
-      nodes = [];
-    }
-    return {
-      ok: true,
-      nodes,
-      compact,
-      url: (meta.url as string) ?? url ?? 'about:blank',
-      parsingLatencyMs: meta.parsing_latency_ms ?? null,
-    };
+    return this._graphPayload(opts);
   }
 
   /**
@@ -586,11 +725,12 @@ export class Browser {
         method: 'Runtime.evaluate',
         params: { expression: expr, returnByValue: true },
       }, timeout) as Record<string, unknown>;
-      const result = (resp?.result ?? {}) as Record<string, unknown>;
-      if (resp?.exceptionDetails) {
-        throw new Error(`act: JS error on ${node!}: ${String((resp.exceptionDetails as {exception?: {description?: string}}).exception?.description ?? resp.exceptionDetails)}`);
+      const body = _unwrapEvaluate(resp) ?? {};
+      const exc = body.exceptionDetails ?? resp?.exceptionDetails;
+      if (exc) {
+        throw new Error(`act: JS error on ${node!}: ${String((exc as {exception?: {description?: string}}).exception?.description ?? exc)}`);
       }
-      const val = result.value;
+      const val = body.value;
       if (val && typeof val === 'object' && (val as {ok?: boolean}).ok === false) {
         throw new Error(`act: could not act on ${node!}: ${String((val as {error?: string}).error)}`);
       }
@@ -628,7 +768,7 @@ export class Browser {
         method: 'Runtime.evaluate',
         params: { expression: 'location.href', returnByValue: true },
       }, timeout) as Record<string, unknown>;
-      const v = (resp?.result as Record<string, unknown>)?.value;
+      const v = _unwrapEvaluate(resp)?.value;
       return typeof v === 'string' ? v : '';
     } catch {
       return '';
@@ -700,7 +840,7 @@ export class Browser {
       params: { expression, returnByValue: true },
     }) as Record<string, unknown>;
 
-    const resultObj = result?.result as Record<string, unknown> | undefined;
+    const resultObj = _unwrapEvaluate(result);
 
     try {
       await this.send({
@@ -770,7 +910,7 @@ export class Browser {
       method: 'Runtime.evaluate',
       params: { expression: 'window.getSelection().toString()', returnByValue: true },
     }) as Record<string, unknown>;
-    const resultObj = res?.result as Record<string, unknown> | undefined;
+    const resultObj = _unwrapEvaluate(res);
     const v = resultObj?.value;
     const selection = typeof v === 'string' ? v : '';
     await this._dispatchHotkey('c', 'KeyC');
