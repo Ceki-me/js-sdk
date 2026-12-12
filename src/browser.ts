@@ -580,15 +580,8 @@ export class Browser {
     if (clip) params.clip = clip;
 
     const result = await this.send({ method: 'Page.captureScreenshot', params }) as Record<string, unknown>;
-    // Defensive: P2P DC path in some extension versions wraps the SW response
-    // inside result.result ({ result: { data } }) instead of flat { data }.
-    // Handle both formats for backward compat with deployed extensions.
-    const nested = (result?.result as Record<string, unknown> | undefined) ?? null;
-    const data = String(
-      (nested !== null && typeof nested.data === 'string')
-        ? nested.data
-        : result?.data ?? '',
-    );
+    // Same P2P DC envelope divergence as everywhere else — see _unwrapEvaluate.
+    const data = String(_unwrapEvaluate(result)?.data ?? '');
 
     // encoding axis: 'png' format returns raw Buffer, 'base64' returns { data }
     if (format === 'png') {
@@ -732,11 +725,12 @@ export class Browser {
         method: 'Runtime.evaluate',
         params: { expression: expr, returnByValue: true },
       }, timeout) as Record<string, unknown>;
-      const result = (resp?.result ?? {}) as Record<string, unknown>;
-      if (resp?.exceptionDetails) {
-        throw new Error(`act: JS error on ${node!}: ${String((resp.exceptionDetails as {exception?: {description?: string}}).exception?.description ?? resp.exceptionDetails)}`);
+      const body = _unwrapEvaluate(resp) ?? {};
+      const exc = body.exceptionDetails ?? resp?.exceptionDetails;
+      if (exc) {
+        throw new Error(`act: JS error on ${node!}: ${String((exc as {exception?: {description?: string}}).exception?.description ?? exc)}`);
       }
-      const val = result.value;
+      const val = body.value;
       if (val && typeof val === 'object' && (val as {ok?: boolean}).ok === false) {
         throw new Error(`act: could not act on ${node!}: ${String((val as {error?: string}).error)}`);
       }
@@ -846,7 +840,7 @@ export class Browser {
       params: { expression, returnByValue: true },
     }) as Record<string, unknown>;
 
-    const resultObj = result?.result as Record<string, unknown> | undefined;
+    const resultObj = _unwrapEvaluate(result);
 
     try {
       await this.send({
@@ -916,7 +910,7 @@ export class Browser {
       method: 'Runtime.evaluate',
       params: { expression: 'window.getSelection().toString()', returnByValue: true },
     }) as Record<string, unknown>;
-    const resultObj = res?.result as Record<string, unknown> | undefined;
+    const resultObj = _unwrapEvaluate(res);
     const v = resultObj?.value;
     const selection = typeof v === 'string' ? v : '';
     await this._dispatchHotkey('c', 'KeyC');
