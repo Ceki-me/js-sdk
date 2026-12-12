@@ -295,13 +295,17 @@ export class DaemonServer {
     };
   }
 
-  private async _handleNavigate(params: Record<string, unknown>): Promise<void> {
+  private async _handleNavigate(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const sessionId = params.session_id as string;
     const url = params.url as string;
     const human = params.human as boolean ?? true;
     const entry = this._sessions.get(sessionId);
     if (!entry) throw new SessionNotFound();
-    await entry.browser.navigate(url, 30000, human ? undefined : { human: false });
+    return await entry.browser.navigate(url, 30000, {
+      human: human ? undefined : false,
+      content: params.content !== false,
+      viewportOnly: Boolean(params.viewport_only),
+    });
   }
 
   private async _handleClick(params: Record<string, unknown>): Promise<{ pointer: number[] }> {

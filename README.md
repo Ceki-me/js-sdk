@@ -144,7 +144,8 @@ Close all sessions and the connection.
 ## Browser Methods
 
 ```typescript
-await browser.navigate(url)                      // Navigate to URL
+await browser.navigate(url)                      // Navigate, then return the page graph (nodes + compact)
+await browser.navigate(url, 30000, { content: false })  // Navigation only, skip the graph
 await browser.click(x, y)                         // Click at coordinates
 await browser.type(text)                          // Type text — one Ceki.typeText command; extension does per-char keydown/keyUp + humanizer delays
 await browser.scroll({ deltaY: -300 })            // Scroll
@@ -343,14 +344,34 @@ import { connect } from '@ceki/sdk';
 const client = await connect('ag_...');
 const { browser } = await client.rent({ scheduleId: SCHEDULE });
 
-const g = await browser.page();                // interaction graph
+// navigate() returns the loaded page as the same graph — no page() call needed
+const g = await browser.navigate('https://news.ycombinator.com');
+console.log(g.compact);                        // "[01] a 'Hacker News' ..."
+console.log(g.nodes);                          // [{id, type, label, selector, action, href}, ...]
+
 await browser.act('fill[02]:crypto');          // type into search
 await browser.act('click[03]');                // submit search
 const { diff } = await browser.act('click[04]');
+
+const later = await browser.page();            // re-read the graph any time
 ```
 
+`navigate()` waits for the new document before parsing and returns `nodes` +
+`compact` — the page's actionable body, not the raw `<html>/<head>` markup.
+It resolves after `Page.navigate` only *starts* loading, so reading straight
+away would otherwise hand back the previous document. Pass
+`{ content: false }` to skip the parse when you are navigating in a loop.
+
+`ok` tells you whether the page actually loaded: a navigation that fails with
+`net::ERR_NAME_NOT_RESOLVED` still resolves, so it is reported as
+`{ ok: false, errorText }` (and the error page is not parsed). `url` is the
+tab's real location **after redirects** — `http://wikipedia.org/` reports
+`https://www.wikipedia.org/` — so the graph and the url always describe the
+same document.
+
 `@vexralabs/zerodom` is an **optional** dependency — the core SDK works
-without it; `page()`/`act()` throw a clear error until it's installed.
+without it; `page()`/`act()` throw a clear error until it's installed, and
+`navigate()` returns `{ok, url, frameId, warning}` instead of the graph.
 
 ### Commands
 
@@ -369,7 +390,7 @@ without it; `page()`/`act()` throw a clear error until it's installed.
 
 | Command | Description |
 |---|---|
-| `navigate SID URL [--no-human\|--raw]` | Open URL (humanized by default; `--no-human` skips pre/post delays) |
+| `navigate SID URL [--no-human\|--raw] [--no-content] [--viewport-only]` | Open URL and print the page graph (humanized by default; `--no-human` skips pre/post delays, `--no-content` skips the graph) |
 | `click SID X Y [--no-human\|--raw]` | Click at viewport coordinates (mousemove trail ON by default; `--no-human` for direct jump) |
 | `type SID TEXT [--selector CSS] [--no-human\|--raw]` | Type text (humanized by default; `--no-human` for flat keystrokes) |
 | `scroll SID X Y DY [--no-human\|--raw]` | Scroll from (X, Y) by `DY` pixels (eased by default; `--no-human` for raw CDP wheel) |

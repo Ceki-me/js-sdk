@@ -113,6 +113,18 @@ describe('copy()', () => {
     expect(sendSpy).toHaveBeenCalledTimes(3);
   });
 
+  it('reads the selection through the nested P2P envelope', async () => {
+    // Providers on the P2P DataChannel path wrap the SW reply one level deeper.
+    // Reading only the flat form silently returned '' — a copy that looks like
+    // an empty selection.
+    const sendSpy = vi
+      .spyOn(browser, 'send')
+      .mockResolvedValue({ result: { result: { value: 'hello world' } } });
+
+    expect(await browser.copy()).toBe('hello world');
+    expect(sendSpy).toHaveBeenCalledTimes(3);
+  });
+
   it('never calls Input.insertText (guard against 4091-era direct insertion)', async () => {
     const sendSpy = vi.spyOn(browser, 'send').mockResolvedValue({ result: { value: 'x' } });
     await browser.copy();

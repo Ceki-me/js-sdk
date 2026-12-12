@@ -63,7 +63,10 @@ describe('navigate()', () => {
   it('sends CDP Page.navigate via WS and receives response', async () => {
     autoRespondCdp({ url: 'https://example.com', frameId: 'F1' });
 
-    const result = await browser.navigate('https://example.com');
+    // content: false — this test pins the raw navigation round trip. The
+    // post-navigation page graph is covered in navigate-graph.test.ts, and it
+    // polls real timers, which the fake clock here would stall.
+    const result = await browser.navigate('https://example.com', 30000, { content: false });
 
     expect(result.url).toBe('https://example.com');
     expect(result.frameId).toBe('F1');
