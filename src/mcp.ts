@@ -117,13 +117,23 @@ export class CekiMcpServer {
 
     mcp.registerTool('browser_navigate', {
       title: 'Navigate to URL',
-      description: 'Navigate the active browser to a URL.',
+      description:
+        'Navigate the active browser to a URL and return the loaded page as a ' +
+        'token-lean interaction graph (same `nodes`/`compact` shape as ' +
+        'browser_page) — no second page() call needed.',
       inputSchema: {
         url: z.string().describe('URL to navigate to'),
         timeout: z.number().int().positive().optional().describe('CDP timeout ms'),
+        content: z.boolean().optional()
+          .describe('Return the page graph (default true). false = navigation result only'),
+        viewport_only: z.boolean().optional()
+          .describe('Drop graph nodes outside the viewport'),
       },
     }, async (args) => {
-      const result = await this.requireBrowser().navigate(args.url, args.timeout ?? 30000);
+      const result = await this.requireBrowser().navigate(args.url, args.timeout ?? 30000, {
+        content: args.content,
+        viewportOnly: args.viewport_only,
+      });
       return text(result);
     });
 

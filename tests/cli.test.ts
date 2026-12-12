@@ -5,10 +5,14 @@ import * as path from 'node:path';
 
 const CLI_PATH = path.resolve(__dirname, '../dist/cli.js');
 
-function run(args: string[], env?: Record<string, string>): Promise<{ stdout: string; stderr: string; code: number | null }> {
+function run(
+  args: string[],
+  env?: Record<string, string>,
+  opts: { exactEnv?: boolean } = {},
+): Promise<{ stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve) => {
     const child = execFile('node', [CLI_PATH, ...args], {
-      env: { ...process.env, ...env },
+      env: opts.exactEnv ? { ...env } : { ...process.env, ...env },
       timeout: 5000,
     }, (error, stdout, stderr) => {
       resolve({
@@ -48,19 +52,21 @@ describe('CLI', () => {
   });
 
   it('missing CEKI_API_KEY exits 2 with error JSON on stderr', async () => {
-    // Remove CEKI_API_KEY from env
+    // Both names must be absent — the CLI reads CEKI_AGENT_TOKEN first, so a
+    // host that exports it (agents do) would otherwise rent for real.
     const cleanEnv: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) {
-      if (k !== 'CEKI_API_KEY' && v !== undefined) {
+      if (k !== 'CEKI_API_KEY' && k !== 'CEKI_AGENT_TOKEN' && v !== undefined) {
         cleanEnv[k] = v;
       }
     }
 
-    const r = await run(['rent', '--schedule', '1'], { CEKI_API_KEY: '' });
+    const r = await run(['rent', '--schedule', '1'], cleanEnv, { exactEnv: true });
     // The process should exit with code 2
     // execFile returns the exit code via error.code as a number
+    expect(r.code).toBe(2);
     expect(r.stderr).toContain('"error"');
-    expect(r.stderr).toContain('CEKI_API_KEY');
+    expect(r.stderr).toMatch(/CEKI_(AGENT_)?TOKEN|CEKI_API_KEY/);
   });
 
   it('unknown command exits 1 with error', async () => {

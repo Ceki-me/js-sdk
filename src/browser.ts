@@ -236,14 +236,139 @@ export class Browser {
     return this._humanizer;
   }
 
-  async navigate(url: string, timeout = 30000, opts?: { human?: boolean }): Promise<{ url: string; frameId?: string }> {
+  /**
+   * Navigate the active tab, then return the page body as a zerodom graph.
+   *
+   * `Page.navigate` only *starts* a navigation, so the raw HTML read right
+   * after it is either the previous document or a half-built one. Waiting for
+   * the new document and handing it to the same parser `page()` uses means a
+   * caller gets the page's actionable content in one call — no second round
+   * trip, and no raw `<html>/<head>` boilerplate in the result.
+   *
+   * Pass `content: false` to keep the old `{url, frameId}` shape (and skip the
+   * parse) — useful when the caller navigates several times and only reads the
+   * graph once. Without the optional `@vexralabs/zerodom` package the
+   * navigation still succeeds; the result then carries a `warning` instead of
+   * `nodes`/`compact`.
+   */
+  async navigate(
+    url: string,
+    timeout = 30000,
+    opts?: { human?: boolean; content?: boolean; viewportOnly?: boolean },
+  ): Promise<Record<string, unknown>> {
     const h = this._humanizeForCall(opts?.human);
     if (h) await h.before('navigate');
     const result = await this.send({ method: 'Page.navigate', params: { url } }, timeout) as Record<string, unknown>;
     if (h) await h.after('navigate');
-    return {
-      url: String(result?.url ?? url),
+
+    const finalUrl = String(result?.url ?? url);
+    const nav: Record<string, unknown> = {
+      ok: true,
+      url: finalUrl,
       frameId: result?.frameId ? String(result.frameId) : undefined,
+    };
+    if (opts?.content === false) return nav;
+
+    await this._waitForLoad();
+    try {
+      const graph = await this._graphPayload({ url: finalUrl, viewportOnly: opts?.viewportOnly, timeout });
+      return { ...graph, ...nav, url: graph.url || finalUrl };
+    } catch (e) {
+      // The page did load — a missing optional dependency or a page that
+      // blanks its body must never turn a successful navigation into an error.
+      return { ...nav, warning: (e as Error).message };
+    }
+  }
+
+  /**
+   * Wait for the document started by `Page.navigate` to finish loading.
+   *
+   * `Page.navigate` resolves as soon as Chrome accepts the navigation, and a
+   * read at that moment can still see the *previous* document as `complete`.
+   * So a `complete` reading only counts once we have either observed a
+   * non-complete state (the new document started) or seen it three polls in a
+   * row (~450 ms of stability) — which covers both slow and instant loads.
+   * Pages that never fire `load` (long-poll, SPA with a hanging request) just
+   * hit the cap; the graph is best-effort either way.
+   *
+   * The poll interval backs off from 150 ms to 500 ms: every poll is one relay
+   * CDP command, and a flat 150 ms over the full 15 s would spend ~100 of the
+   * 500-per-minute command budget on a page that may never finish loading.
+   */
+  private async _waitForLoad(maxWaitMs = 15000): Promise<void> {
+    const deadline = Date.now() + maxWaitMs;
+    let sawLoading = false;
+    let stableComplete = 0;
+    let interval = 150;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, interval));
+      interval = Math.min(Math.round(interval * 1.4), 500);
+      let state: { rs?: string } | null = null;
+      try {
+        state = await this._evaluateValue(
+          "(function(){return {rs:document.readyState};})()",
+          5000,
+        ) as { rs?: string } | null;
+      } catch {
+        // Execution context destroyed mid-navigation — the new document is on
+        // its way, which is exactly the "loading" signal we want.
+        sawLoading = true;
+        continue;
+      }
+      if (!state || state.rs !== 'complete') {
+        sawLoading = true;
+        stableComplete = 0;
+        continue;
+      }
+      if (sawLoading) return;
+      stableComplete++;
+      if (stableComplete >= 3) return;
+    }
+  }
+
+  /** `Runtime.evaluate` → the JS value (no CDP envelope), for small probes. */
+  private async _evaluateValue(expression: string, timeout = 30000): Promise<unknown> {
+    const resp = await this.send({
+      method: 'Runtime.evaluate',
+      params: { expression, returnByValue: true },
+    }, timeout) as Record<string, unknown>;
+    return (resp?.result as Record<string, unknown>)?.value;
+  }
+
+  /**
+   * Live page → zerodom graph payload (`nodes`, `compact`, url, latency).
+   *
+   * Shared by {@link page} and {@link navigate} so both return the exact same
+   * shape. Throws when zerodom is missing or the page has no HTML.
+   */
+  private async _graphPayload(opts: { url?: string; viewportOnly?: boolean; timeout?: number } = {}): Promise<Record<string, unknown>> {
+    const { url, viewportOnly, timeout = 30000 } = opts;
+    const zd = _loadZerodom();
+    const html = await this._outerHtml(timeout);
+    const graph = zd.parseHtml(html, url ?? 'about:blank', viewportOnly ?? false);
+
+    const compact = graph.toCompactText();
+    let nodes: Record<string, unknown>[] = [];
+    let meta: Record<string, unknown> = {};
+    try {
+      const payload = JSON.parse(graph.toJson()) as Record<string, unknown>;
+      meta = (payload.metadata ?? {}) as Record<string, unknown>;
+      const raw = (payload.nodes ?? []) as Record<string, unknown>[];
+      nodes = raw
+        .filter((n) => n && typeof n.id === 'string')
+        .map((n) => ({
+          id: n.id, type: n.type, role: n.role, label: n.label,
+          selector: n.selector, action: n.action, href: n.href,
+        }));
+    } catch {
+      nodes = [];
+    }
+    return {
+      ok: true,
+      nodes,
+      compact,
+      url: (meta.url as string) ?? url ?? 'about:blank',
+      parsingLatencyMs: meta.parsing_latency_ms ?? null,
     };
   }
 
@@ -466,34 +591,7 @@ export class Browser {
    * with {@link act}. Roughly 60-90% fewer tokens than the raw HTML.
    */
   async page(opts: { url?: string; viewportOnly?: boolean; timeout?: number } = {}): Promise<Record<string, unknown>> {
-    const { url, viewportOnly, timeout = 30000 } = opts;
-    const zd = _loadZerodom();
-    const html = await this._outerHtml(timeout);
-    const graph = zd.parseHtml(html, url ?? 'about:blank', viewportOnly ?? false);
-
-    const compact = graph.toCompactText();
-    let nodes: Record<string, unknown>[] = [];
-    let meta: Record<string, unknown> = {};
-    try {
-      const payload = JSON.parse(graph.toJson()) as Record<string, unknown>;
-      meta = (payload.metadata ?? {}) as Record<string, unknown>;
-      const raw = (payload.nodes ?? []) as Record<string, unknown>[];
-      nodes = raw
-        .filter((n) => n && typeof n.id === 'string')
-        .map((n) => ({
-          id: n.id, type: n.type, role: n.role, label: n.label,
-          selector: n.selector, action: n.action, href: n.href,
-        }));
-    } catch {
-      nodes = [];
-    }
-    return {
-      ok: true,
-      nodes,
-      compact,
-      url: (meta.url as string) ?? url ?? 'about:blank',
-      parsingLatencyMs: meta.parsing_latency_ms ?? null,
-    };
+    return this._graphPayload(opts);
   }
 
   /**

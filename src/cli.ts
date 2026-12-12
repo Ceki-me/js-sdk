@@ -59,9 +59,11 @@ function err(error: string, code = 'error'): void {
 }
 
 function getApiKey(): string {
-  const key = process.env.CEKI_API_KEY;
+  const key = process.env.CEKI_AGENT_TOKEN ?? process.env.CEKI_API_KEY;
   if (!key) {
-    err('CEKI_API_KEY not set', 'auth');
+    // Same precedence as resolveToken() in contract.ts: an agent's own token
+    // may live in either variable, so both names are accepted.
+    err('neither CEKI_AGENT_TOKEN nor CEKI_API_KEY is set', 'auth');
     process.exit(2);
   }
   return key;
@@ -409,11 +411,15 @@ async function cmdNavigate(sid: string, args: string[]): Promise<void> {
     process.exit(1);
   }
   const raw = parseNoHuman(args);
+  const noContent = args.includes('--no-content');
+  const viewportOnly = args.includes('--viewport-only');
   // Try daemon
   if (await isRunning()) {
     try {
-      await _daemonRequest('/navigate', { session_id: sid, url, human: !raw });
-      out({ ok: true });
+      const result = await _daemonRequest('/navigate', {
+        session_id: sid, url, human: !raw, content: !noContent, viewport_only: viewportOnly,
+      }) as Record<string, unknown>;
+      out(result);
       return;
     } catch (e) {
       err((e as Error).message, 'daemon');
@@ -424,8 +430,12 @@ async function cmdNavigate(sid: string, args: string[]): Promise<void> {
   const apiKey = getApiKey();
   const [client, browser] = await resumeBrowser(apiKey, sid);
   try {
-    await browser.navigate(url, 30000, raw ? { human: false } : undefined);
-    out({ ok: true });
+    const result = await browser.navigate(url, 30000, {
+      human: raw ? false : undefined,
+      content: !noContent,
+      viewportOnly,
+    });
+    out(result);
   } finally {
     await closeClient(client);
   }
@@ -1340,7 +1350,7 @@ Commands:
   page <sid> [--url URL] [--viewport-only]
   action <sid> <node> [--value TEXT]   (node: 45 | click[45] | fill[45]:text)
   screenshot <sid> -o PATH [--full] [--format png|jpeg]
-  navigate <sid> <url> [--no-human|--raw]
+  navigate <sid> <url> [--no-human|--raw] [--no-content] [--viewport-only]  (returns the page graph)
   click <sid> <x> <y> [--no-human|--raw]
   type <sid> "<text>" [--no-human|--raw]   (humanized by default)
   scroll <sid> <x> <y> <dy> [--no-human|--raw]
@@ -1421,12 +1431,12 @@ Commands:
   hire my-jobs                        (get-my-jobs — hire schedules I posted, type 3)
 
 Environment:
-  CEKI_API_KEY (required)
+  CEKI_AGENT_TOKEN (agent token; falls back to CEKI_API_KEY)
+  CEKI_API_KEY (legacy name for the same token)
   CEKI_RELAY_URL (default: wss://browser.ceki.me/ws/agent)
   CEKI_API_URL (default: https://api.ceki.me)
   CEKI_CHAT_URL (default: https://chat.ceki.me/api/chat)
   CEKI_BASIC_AUTH_USER / CEKI_BASIC_AUTH_PASS (optional)
-  CEKI_AGENT_TOKEN (contract/timelog; falls back to CEKI_API_KEY)
   CEKI_AGENT_MCP_ENDPOINT (override /mcp/agent endpoint)
   CEKI_CONTRACT_IDS (default contract for 'contract tasks'/'create')
 
