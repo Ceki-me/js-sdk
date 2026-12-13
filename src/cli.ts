@@ -19,7 +19,8 @@ import { saveSession, loadSession, deleteSession, getLastSeenTs, updateLastSeenT
 import type { ConnectOptions, ChatMessage } from './types.js';
 import type { Browser } from './browser.js';
 import { cmdContract, cmdHire, cmdTimelog } from './contract-cli.js';
-import { DaemonServer, checkHealth, isRunning } from './daemon.js';
+import { DaemonServer, checkHealth, daemonVersion, isRunning } from './daemon.js';
+import { onDiskVersion, restartDaemon, syncDaemonVersion } from './daemon-sync.js';
 import { spawn } from 'node:child_process';
 
 /** Load ~/.ceki/config KEY=VALUE lines into process.env (env wins). Silently skip if missing. */
@@ -158,6 +159,10 @@ async function cmdRent(args: string[]): Promise<void> {
       process.stderr.write('daemon did not start, falling back to one-shot\n');
     }
   }
+
+  // An upgraded SDK leaves a stale daemon serving old code — bring it forward
+  // before routing anything through it.
+  if (await isRunning()) await syncDaemonVersion();
 
   // Try daemon route
   if (await isRunning()) {
@@ -1268,7 +1273,7 @@ async function cmdVault(args: string[]): Promise<void> {
 async function cmdDaemon(args: string[]): Promise<void> {
   const action = args[0];
   if (!action) {
-    err('Usage: ceki daemon start|stop|status', 'args');
+    err('Usage: ceki daemon start|stop|restart|status', 'args');
     process.exit(1);
   }
 
@@ -1320,10 +1325,40 @@ async function cmdDaemon(args: string[]): Promise<void> {
       process.exit(1);
       break;
     }
+    case 'restart': {
+      // Unconditional: the operator asked, so honour it even with sessions
+      // live (that is the point of a manual restart). cmdRent's version check
+      // is the automatic path and does refuse.
+      const before = await checkHealth();
+      const ok = await restartDaemon();
+      if (!ok) {
+        err('daemon failed to restart', 'daemon');
+        process.exit(6);
+      }
+      const after = await checkHealth();
+      out({
+        ok: true,
+        previous_pid: before?.pid ?? null,
+        pid: after?.pid ?? null,
+        version: daemonVersion(after) ?? null,
+      });
+      break;
+    }
     case 'status': {
       const health = await checkHealth();
       if (health?.ok === true) {
-        out({ running: true, pid: health.pid });
+        const running = daemonVersion(health);
+        const wanted = onDiskVersion();
+        out({
+          running: true,
+          pid: health.pid,
+          version: running,
+          cli_version: wanted,
+          // null when the daemon predates /health reporting a version, so a
+          // caller can tell "stale" from "unknown build".
+          stale: running !== wanted,
+          sessions: health.sessions ?? null,
+        });
       } else {
         out({ running: false });
       }
@@ -1369,6 +1404,7 @@ Commands:
   stop <sid>
 
   daemon start           Start persistent daemon (HTTP IPC on 127.0.0.1:18777)
+  daemon restart         Restart it (picks up a newly installed SDK version)
   daemon stop            Stop daemon gracefully
   daemon status          Check if daemon is running
 

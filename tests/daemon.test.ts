@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as http from 'node:http';
 import * as fs from 'node:fs';
-import { DaemonServer, checkHealth } from '../src/daemon.js';
+import { DaemonServer, checkHealth, daemonVersion } from '../src/daemon.js';
+import { captureDaemonEnv, syncDaemonVersion } from '../src/daemon-sync.js';
 
 const TEST_PORT = 18999; // non-standard port to avoid conflicts
 const TEST_HOST = '127.0.0.1';
@@ -45,6 +46,18 @@ describe('DaemonServer', () => {
     const body = await resp.json();
     expect(body.ok).toBe(true);
     expect(typeof body.pid).toBe('number');
+  });
+
+  it('reports the loaded SDK version and live session count on /health', async () => {
+    await server.start();
+    const body = await (await fetch(`http://${TEST_HOST}:${TEST_PORT}/health`)).json();
+
+    // Version must match the manifest the CLI reads, or an upgraded install
+    // would look permanently stale and restart the daemon on every command.
+    expect(body.version).toBe(
+      JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf-8')).version,
+    );
+    expect(body.sessions).toBe(0);
   });
 
   it('returns 405 on non-POST / non-GET requests', async () => {
@@ -287,5 +300,152 @@ describe('checkHealth', () => {
     } finally {
       await server.stop();
     }
+  });
+});
+
+describe('daemonVersion', () => {
+  it('passes through the version the daemon reports', () => {
+    expect(daemonVersion({ ok: true, version: '1.25.0' })).toBe('1.25.0');
+  });
+
+  it('returns null for a daemon that predates the field', () => {
+    // Pre-upgrade daemons answer {ok, pid} only. null is the signal callers
+    // use to mean "cannot prove it is current" → treat as stale.
+    expect(daemonVersion({ ok: true, pid: 42 })).toBeNull();
+    expect(daemonVersion(null)).toBeNull();
+    expect(daemonVersion({ ok: true, version: '' })).toBeNull();
+  });
+});
+
+describe('syncDaemonVersion', () => {
+  const ON_DISK = JSON.parse(
+    fs.readFileSync(new URL('../package.json', import.meta.url), 'utf-8'),
+  ).version as string;
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('does nothing when the daemon already runs the on-disk version', async () => {
+    const restart = vi.fn();
+    const ok = await syncDaemonVersion({
+      probe: async () => ({ ok: true, pid: 1, version: ON_DISK, sessions: 0, runtime: 'node' }),
+      restart,
+    });
+    expect(ok).toBe(true);
+    expect(restart).not.toHaveBeenCalled();
+  });
+
+  it('restarts a daemon running an older version when it holds no sessions', async () => {
+    const restart = vi.fn(async () => true);
+    const ok = await syncDaemonVersion({
+      probe: async () => ({ ok: true, pid: 1, version: '0.0.1-old', sessions: 0, runtime: 'node' }),
+      restart,
+    });
+    expect(ok).toBe(true);
+    expect(restart).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats a daemon with no version field as stale (pre-upgrade build)', async () => {
+    const restart = vi.fn(async () => true);
+    await syncDaemonVersion({
+      probe: async () => ({ ok: true, pid: 1, sessions: 0, runtime: 'node' }),
+      restart,
+    });
+    expect(restart).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses to restart while sessions are live', async () => {
+    // A rental costs real money; killing it on an upgrade is worse than
+    // running one release behind until the sessions finish.
+    const restart = vi.fn(async () => true);
+    const ok = await syncDaemonVersion({
+      probe: async () => ({ ok: true, pid: 1, version: '0.0.1-old', sessions: 2, runtime: 'node' }),
+      restart,
+    });
+    expect(ok).toBe(false);
+    expect(restart).not.toHaveBeenCalled();
+  });
+
+  it('refuses when a stale daemon cannot report its session count', async () => {
+    const restart = vi.fn(async () => true);
+    const ok = await syncDaemonVersion({
+      probe: async () => ({ ok: true, pid: 1, version: '0.0.1-old', runtime: 'node' }),
+      restart,
+    });
+    expect(ok).toBe(false);
+    expect(restart).not.toHaveBeenCalled();
+  });
+
+  it('does nothing when no daemon is running', async () => {
+    const restart = vi.fn(async () => true);
+    const ok = await syncDaemonVersion({ probe: async () => null, restart });
+    expect(ok).toBe(false);
+    expect(restart).not.toHaveBeenCalled();
+  });
+
+  it('honours the CEKI_DAEMON_NO_AUTOUPDATE escape hatch', async () => {
+    vi.stubEnv('CEKI_DAEMON_NO_AUTOUPDATE', '1');
+    const restart = vi.fn(async () => true);
+    const ok = await syncDaemonVersion({
+      probe: async () => ({ ok: true, pid: 1, version: '0.0.1-old', sessions: 0, runtime: 'node' }),
+      restart,
+    });
+    expect(ok).toBe(true);
+    expect(restart).not.toHaveBeenCalled();
+  });
+});
+
+describe('captureDaemonEnv', () => {
+  it('rebuilds the env of a live process instead of the caller\'s', () => {
+    // Restarting under the caller's env is the bug this guards: the daemon
+    // keeps its port but starts acting as whoever ran the restart.
+    const env = captureDaemonEnv(process.pid);
+    expect(env).not.toBeNull();
+    // A var only this test process knows proves we read *its* environ.
+    const marker = process.env.CEKI_TEST_MARKER;
+    if (marker !== undefined) expect(env!.CEKI_TEST_MARKER).toBe(marker);
+    expect(env!.PATH).toBe(process.env.PATH);
+  });
+
+  it('returns null for a pid that does not exist', () => {
+    expect(captureDaemonEnv(2 ** 22 + 12345)).toBeNull();
+  });
+
+  it('drops malformed entries instead of producing bogus keys', () => {
+    const env = captureDaemonEnv(process.pid)!;
+    for (const key of Object.keys(env)) {
+      expect(key).toMatch(/^[A-Za-z_][A-Za-z0-9_]*$/);
+    }
+    expect(Object.keys(env).length).toBeGreaterThan(0);
+  });
+});
+
+describe('syncDaemonVersion cross-SDK ownership', () => {
+  it('does not restart a daemon owned by the python SDK', async () => {
+    // Both SDKs serve the same port with the same /health shape. Restarting
+    // the other one would replace it with a node program on the same port.
+    const restart = vi.fn(async () => true);
+    const ok = await syncDaemonVersion({
+      quiet: true,
+      probe: async () => ({ ok: true, pid: 1, version: '2.41.0', sessions: 0, runtime: 'python' }),
+      restart,
+    });
+    expect(ok).toBe(false);
+    expect(restart).not.toHaveBeenCalled();
+  });
+
+  it('does not restart a daemon that declares no runtime', async () => {
+    // Regression: every daemon predating the runtime field answers like this,
+    // and guessing "ours" replaced a peer's daemon with the other language.
+    const restart = vi.fn(async () => true);
+    const ok = await syncDaemonVersion({
+      quiet: true,
+      probe: async () => ({ ok: true, pid: 1, version: '0.0.1-old', sessions: 0 }),
+      restart,
+    });
+    expect(ok).toBe(false);
+    expect(restart).not.toHaveBeenCalled();
   });
 });

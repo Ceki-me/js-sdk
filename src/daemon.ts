@@ -20,10 +20,43 @@ import { connect } from './client.js';
 import type { Client } from './client.js';
 import type { Browser } from './browser.js';
 import { SessionNotFound } from './errors.js';
+
+/**
+ * Version of the SDK this process loaded, read from the published manifest.
+ *
+ * Deliberately a runtime read, not a hard-coded constant: the point is to
+ * compare the daemon's loaded build against whatever the CLI sees on disk, and
+ * a constant would need bumping in two places to stay honest. Resolved the
+ * same way `ceki --version` does it (dist/../package.json), so both always
+ * report the same number from the same file. Falls back to 'unknown' when the
+ * bundle is used outside a package tree (tests, embedding).
+ */
+const SDK_VERSION: string = (() => {
+  try {
+    const pkgPath = path.resolve(
+      path.dirname(new URL(import.meta.url).pathname), '..', 'package.json',
+    );
+    return (JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as { version?: string }).version ?? 'unknown';
+  } catch {
+    return 'unknown';
+  }
+})();
 import type { Profile } from './types.js';
 
 const DAEMON_HOST = '127.0.0.1';
 const PID_FILE = '/tmp/ceki-daemon.pid';
+
+/** Shape of the daemon's unauthenticated GET /health reply. */
+export interface DaemonHealth {
+  ok: boolean;
+  pid?: number;
+  /** SDK version the daemon process loaded at start; absent on pre-upgrade daemons. */
+  version?: string;
+  /** Live rentals held by the daemon; absent on pre-upgrade daemons. */
+  sessions?: number;
+  /** Owning SDK ('node' | 'python'); absent on pre-upgrade daemons. */
+  runtime?: string;
+}
 
 /** Resolve the daemon port from env (default 18777). */
 function daemonPort(): number {
@@ -100,15 +133,28 @@ export async function isRunning(port?: number): Promise<boolean> {
  * Used by the CLI and rent auto-start logic.
  * @param port — override port (default from env CEKI_DAEMON_PORT or 18777)
  */
-export async function checkHealth(port?: number): Promise<{ ok: boolean; pid?: number } | null> {
+export async function checkHealth(port?: number): Promise<DaemonHealth | null> {
   try {
     const p = port ?? daemonPort();
     const resp = await fetch(`http://${DAEMON_HOST}:${p}/health`);
     if (!resp.ok) return null;
-    return await resp.json() as { ok: boolean; pid?: number };
+    return await resp.json() as DaemonHealth;
   } catch {
     return null;
   }
+}
+
+/**
+ * Version the *running* daemon loaded, or null when it predates this field.
+ *
+ * A daemon is a long-lived process holding the SDK modules it loaded at start,
+ * so `npm i -g @ceki/sdk` does not affect it: the new CLI talks to an old
+ * in-memory daemon. Reporting the version in /health lets the CLI notice the
+ * mismatch instead of silently routing new flags at code that predates them.
+ */
+export function daemonVersion(health: DaemonHealth | null): string | null {
+  const v = health?.version;
+  return typeof v === 'string' && v ? v : null;
 }
 
 // ── Endpoint dispatch ─────────────────────────────────────────────────────
@@ -221,7 +267,20 @@ export class DaemonServer {
     // Health endpoint: GET /health returns liveness without auth.
     if (url.pathname === '/health') {
       if (req.method === 'GET') {
-        sendJson(res, 200, { ok: true, pid: process.pid });
+        sendJson(res, 200, {
+          ok: true,
+          pid: process.pid,
+          version: SDK_VERSION,
+          // Live rentals held by this daemon. Callers that restart it on a
+          // version change use this to avoid killing sessions in flight.
+          sessions: this._sessions.size,
+          // Which SDK owns this daemon. Both SDKs serve the same port with the
+          // same /health shape, so a caller about to restart it must know which
+          // language the replacement has to be written in — otherwise node
+          // restarts a python daemon as a node one (or the reverse) and changes
+          // the implementation under the operator.
+          runtime: 'node',
+        });
         return;
       }
       sendJson(res, 405, { ok: false, error: 'method not allowed' });
