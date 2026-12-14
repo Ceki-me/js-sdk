@@ -620,10 +620,18 @@ export class Client {
       if (this._closed) return;
       this._closeWs();
       this._connectResolve = () => {
-        // After reconnect, resume all active browsers
+        // After reconnect the old socket is gone from the relay's renter
+        // registry, so every held session must be reclaimed before the grace
+        // timer reaps it — otherwise commands keep going out while responses
+        // have nowhere to land.
         for (const browser of this._activeBrowsers.values()) {
           this._wsSend({ type: 'resume', session_id: browser.sessionId });
         }
+        // The P2P transport died with the socket: its DataChannel was bound to
+        // the old signaling exchange. Rebuild it and clear the per-browser
+        // WS-fallback flag, or the session stays on the slow WS path forever
+        // (`_p2pFallback` is permanent by design).
+        this._resumeP2pAfterReconnect();
       };
       this._connectReject = () => {
         // Reconnect failed, try again
@@ -632,6 +640,32 @@ export class Client {
       };
       this._openWs();
     }, delay);
+  }
+
+  /**
+   * Rebuild the P2P transport after a reconnect and re-arm WS fallback.
+   *
+   * The DataChannel belongs to the signaling exchange of the socket that died,
+   * so it is unusable once the socket is replaced. Browsers that fell back to
+   * WS (`_p2pFallback` is set permanently when a DC send fails) get one more
+   * chance: with a fresh transport the DC may well open this time.
+   */
+  private _resumeP2pAfterReconnect(): void {
+    if (!this._p2pEnabled) return;
+    const sessionIds = [...this._activeBrowsers.keys()];
+    if (sessionIds.length === 0) return;
+
+    if (this._p2p !== null) {
+      this._p2p.close().catch(() => {});
+      this._p2p = null;
+    }
+    for (const browser of this._activeBrowsers.values()) {
+      browser._p2pFallback = false;
+    }
+    this._p2pReady = false;
+    this._initP2P(sessionIds[0]).catch((err) => {
+      console.warn('p2p: re-init after reconnect failed:', err);
+    });
   }
 
   private _startHeartbeat(): void {
