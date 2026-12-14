@@ -35,7 +35,9 @@ function makeMockClient() {
     _chatUrl: 'wss://chat.example.com',
     _basicAuth: undefined,
     _activeBrowsers: new Map<string, Browser>(),
-    _p2p: null,
+    _p2pSessions: new Map(),
+    _p2pLast: new Map(),
+    p2pFor: () => null,
     _wsSend: vi.fn(),
   } as unknown as Client;
 }
@@ -135,9 +137,10 @@ describe('Client._initP2P capture wiring', () => {
     await (client as unknown as { _initP2P: (sid: string) => Promise<void> })
       ._initP2P('sess-test-123');
 
-    const transport = client._p2p as unknown as {
-      onCaptureData: ((msg: Record<string, unknown>) => void) | null;
-    };
+    const transport = (client as unknown as { _p2pLast: Map<string, any> })
+      ._p2pLast.get('sess-test-123') as {
+        onCaptureData: ((msg: Record<string, unknown>) => void) | null;
+      };
     expect(transport.onCaptureData).toBeTypeOf('function');
 
     transport.onCaptureData!({ type: 'video-frame', data: 'abc' });

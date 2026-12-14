@@ -176,7 +176,7 @@ export class Browser {
     }
 
     const id = this._cdpCounter++;
-    const p2p = this._client._p2p;
+    const p2p = this._client.p2pFor(this.sessionId);
     const usingDc = p2p !== null && !this._p2pFallback;
 
     const wsMsg: Record<string, unknown> = {
@@ -1029,7 +1029,7 @@ export class Browser {
     params: Record<string, unknown>,
   ): Promise<void> {
     const id = this._cdpCounter++;
-    const p2p = this._client._p2p;
+    const p2p = this._client.p2pFor(this.sessionId);
     if (p2p && !this._p2pFallback) {
       // P2P chosen — send over the ceki-cmd DC (sendCdp is fire-and-forget).
       await p2p.sendCdp({
@@ -1085,7 +1085,7 @@ export class Browser {
     // first request). Sending it over the signaling WS also works, but the DC
     // path is the canonical one and applies cookies with the vault barrier —
     // route it through the session's chosen transport, like sendInput does.
-    const p2p = this._client._p2p;
+    const p2p = this._client.p2pFor(this.sessionId);
     if (p2p && !this._p2pFallback) {
       await p2p.sendCdp(msg).catch(() => {});
     } else {
@@ -1470,6 +1470,21 @@ export class Browser {
         // handler errors should not break dispatch
       }
     }
+  }
+
+  /**
+   * @internal Mark this rental dead without a relay message.
+   *
+   * Used when the client cannot reach the relay at all, so no `session.ended`
+   * will ever arrive: waiters and pending commands must still be released.
+   */
+  /** @internal */
+  _markEnded(reason: string): void {
+    if (this._endedReason) return;
+    this._endedReason = reason;
+    this._resolveEnded(reason);
+    this._rejectAllPending(new SessionEnded(reason));
+    this._cleanup();
   }
 
   /** @internal */
