@@ -88,6 +88,22 @@ async function closeClient(client: Client): Promise<void> {
  * Send a request to the daemon IPC. Caller MUST check isRunning() first.
  * Throws on daemon error, returns the result data (null for void handlers).
  */
+/**
+ * Warn on stderr and fall through to the one-shot path.
+ *
+ * A daemon that is merely *running* is not a daemon that knows this route: an
+ * older build answers `/vault/apply` with 404, and `isRunning()` only checks
+ * liveness. Treating that as fatal would take `vault apply`, `vault save` and
+ * `wait` out of service until the daemon is restarted, so every daemon-side
+ * problem degrades to the one-shot path instead — the same rental is resumed
+ * there (no new rent is created), which is exactly what these commands did
+ * before the routes existed.
+ */
+function _daemonFallback(path: string, e: unknown): void {
+  const msg = (e as Error)?.message ?? String(e);
+  process.stderr.write(`daemon ${path} unavailable (${msg}), falling back to one-shot\n`);
+}
+
 async function _daemonRequest(path: string, params: Record<string, unknown> = {}): Promise<unknown | null> {
   const port = Number.parseInt(process.env.CEKI_DAEMON_PORT ?? '18777', 10);
   const resp = await fetch(`http://127.0.0.1:${port}${path}`, {
@@ -831,8 +847,7 @@ async function cmdWait(sid: string): Promise<void> {
       out(r as Record<string, unknown>);
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonFallback('/wait', e);
     }
   }
   const apiKey = getApiKey();
@@ -1226,8 +1241,7 @@ async function cmdVault(args: string[]): Promise<void> {
               out({ ok: true, id: r.id, session_id: sid });
               break;
             } catch (e) {
-              err((e as Error).message, 'daemon');
-              process.exit(6);
+              _daemonFallback('/vault/save', e);
             }
           }
           const liveClient = await ensureLiveClient();
@@ -1269,8 +1283,7 @@ async function cmdVault(args: string[]): Promise<void> {
               out(r as Record<string, unknown>);
               break;
             } catch (e) {
-              err((e as Error).message, 'daemon');
-              process.exit(6);
+              _daemonFallback('/vault/apply', e);
             }
           }
           const liveClient = await ensureLiveClient();
