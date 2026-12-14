@@ -11,6 +11,11 @@ import type { Client } from './client.js';
 import { Humanizer } from './humanize/humanizer.js';
 import { HumanProfile } from './humanize/profile.js';
 import { keymapForChar } from './humanize/keymap.js';
+
+// Consecutive command timeouts that mean "this rental is unreachable".
+// Deliberately above a single flake (a slow page, a heavy screenshot) and below
+// "the user will notice on their own": 5 fits both.
+const MAX_FAILED_COMMANDS_BEFORE_GIVING_UP = 5;
 export type { Humanizer, HumanProfile };
 
 // Optional dependency: zerodom's deterministic DOM→interaction-graph parser.
@@ -104,6 +109,16 @@ export class Browser {
   /** @internal */ _lastSeenTs: string | null = null;
   /** @internal */ _cdpCounter = 1;
   /** @internal */ _pendingCdp: Map<number, PendingCdp> = new Map();
+  /**
+   * @internal Commands that timed out back to back since the last success.
+   *
+   * A dead socket is not the only way a rental stops working: the relay can
+   * keep the socket open and the provider stop answering, in which case every
+   * command times out on a session that looks healthy. After
+   * `MAX_FAILED_COMMANDS` consecutive timeouts the session is treated as
+   * unreachable and ended, so it cannot bill in the background.
+   */
+  /** @internal */ _failedCommands = 0;
   /** @internal */ _ended: Promise<string>;
   /** @internal */ _endedReason: string | null = null;
   /** @internal */ _resolveEnded!: (reason: string) => void;
@@ -191,6 +206,7 @@ export class Browser {
       const timer = setTimeout(() => {
         this._pendingCdp.delete(id);
         reject(new TimeoutError(`CDP ${cdp.method} timed out after ${timeout}ms`));
+        this._onCommandTimeout(cdp.method);
       }, timeout);
 
       // Tag pending with transport for response routing (P2P screenshot race fix)
@@ -1409,6 +1425,7 @@ export class Browser {
 
     clearTimeout(pending.timer);
     this._pendingCdp.delete(id);
+    this._failedCommands = 0;
 
     if (msg.ok === false) {
       const error = msg.error as Record<string, unknown> | undefined;
@@ -1485,6 +1502,18 @@ export class Browser {
     this._resolveEnded(reason);
     this._rejectAllPending(new SessionEnded(reason));
     this._cleanup();
+  }
+
+  /** @internal Count a command timeout and give up if the streak is hopeless. */
+  /** @internal */
+  _onCommandTimeout(method: string): void {
+    if (this._endedReason) return;
+    this._failedCommands += 1;
+    if (this._failedCommands < MAX_FAILED_COMMANDS_BEFORE_GIVING_UP) return;
+    console.warn(
+      `client: ${this._failedCommands} commands in a row timed out on session ${this.sessionId} (last: ${method}) — ending it`,
+    );
+    this._client._abandonSession('commands_unreachable', this.sessionId);
   }
 
   /** @internal */
