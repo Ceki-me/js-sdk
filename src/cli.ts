@@ -823,6 +823,18 @@ async function cmdProfile(sid: string, action: string, args: string[]): Promise<
 }
 
 async function cmdWait(sid: string): Promise<void> {
+  // Watching a rental end must not need its own socket: the daemon already
+  // holds one for this session.
+  if (await isRunning()) {
+    try {
+      const r = await _daemonRequest('/wait', { session_id: sid });
+      out(r as Record<string, unknown>);
+      return;
+    } catch (e) {
+      err((e as Error).message, 'daemon');
+      process.exit(6);
+    }
+  }
   const apiKey = getApiKey();
   const [client, browser] = await resumeBrowser(apiKey, sid);
   try {
@@ -1187,23 +1199,40 @@ async function cmdVault(args: string[]): Promise<void> {
           break;
         }
         if (sid) {
+          const metaRaw = parseFlag('--meta');
+          let meta: Record<string, unknown> | undefined;
+          if (metaRaw != null) {
+            try {
+              meta = JSON.parse(metaRaw);
+            } catch {
+              err('--meta must be valid JSON object', 'args');
+              process.exit(1);
+            }
+            if (typeof meta !== 'object' || meta === null || Array.isArray(meta)) {
+              err('--meta must be a JSON object', 'args');
+              process.exit(1);
+            }
+          }
+          // Same reason as apply: snapshot through the daemon's own connection.
+          if (await isRunning()) {
+            try {
+              const r = await _daemonRequest('/vault/save', {
+                session_id: sid,
+                label: label ?? null,
+                include_session_storage: !hasFlag('--no-session-storage'),
+                overwrite: !!idRaw,
+                meta,
+              }) as Record<string, unknown>;
+              out({ ok: true, id: r.id, session_id: sid });
+              break;
+            } catch (e) {
+              err((e as Error).message, 'daemon');
+              process.exit(6);
+            }
+          }
           const liveClient = await ensureLiveClient();
           const browser = await liveClient.resume(sid, { human: null });
           try {
-            const metaRaw = parseFlag('--meta');
-            let meta: Record<string, unknown> | undefined;
-            if (metaRaw != null) {
-              try {
-                meta = JSON.parse(metaRaw);
-              } catch {
-                err('--meta must be valid JSON object', 'args');
-                process.exit(1);
-              }
-              if (typeof meta !== 'object' || meta === null || Array.isArray(meta)) {
-                err('--meta must be a JSON object', 'args');
-                process.exit(1);
-              }
-            }
             vid = await browser.vault.save({
               label: label ?? null,
               includeSessionStorage: !hasFlag('--no-session-storage'),
@@ -1231,6 +1260,19 @@ async function cmdVault(args: string[]): Promise<void> {
         const sid = parseFlag('--session');
         const schedRaw = parseFlag('--schedule');
         if (sid) {
+          // Prefer the daemon: it already holds this rental, and replaying the
+          // profile through its client avoids opening a SECOND socket under the
+          // same agent token (the two-socket collision).
+          if (await isRunning()) {
+            try {
+              const r = await _daemonRequest('/vault/apply', { session_id: sid, vault_id: id });
+              out(r as Record<string, unknown>);
+              break;
+            } catch (e) {
+              err((e as Error).message, 'daemon');
+              process.exit(6);
+            }
+          }
           const liveClient = await ensureLiveClient();
           const browser = await liveClient.resume(sid, { human: null });
           await browser.vault.restore(id);
