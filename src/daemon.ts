@@ -16,8 +16,7 @@ import * as http from 'node:http';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import { connect } from './client.js';
-import type { Client } from './client.js';
+import { Client } from './client.js';
 import type { Browser } from './browser.js';
 import { SessionNotFound } from './errors.js';
 
@@ -198,6 +197,16 @@ export class DaemonServer {
   private _httpd: http.Server | null = null;
   /** Map<sessionId, {client, browser}> — each rent creates its own client. */
   private _sessions: Map<string, { client: Client; browser: Browser }> = new Map();
+  /**
+   * One relay client per API key, reused by every rent it makes.
+   *
+   * A fresh client per rent (the previous behaviour) means a fresh WebSocket
+   * per rent under the same token: the relay addresses a renter by id, so the
+   * newest socket took over delivery and the older rentals stopped receiving
+   * their cdp_responses. The python daemon already shared the client for this
+   * exact reason; this is the mirrored fix.
+   */
+  private _clients: Map<string, Client> = new Map();
 
   constructor(host: string = DAEMON_HOST, port?: number) {
     this.host = host;
@@ -246,6 +255,10 @@ export class DaemonServer {
       }
     }
     this._sessions.clear();
+    for (const client of this._clients.values()) {
+      try { await client.disconnect(); } catch { /* ignore */ }
+    }
+    this._clients.clear();
     // Close HTTP server
     if (this._httpd) {
       await new Promise<void>((resolve) => this._httpd!.close(() => resolve()));
@@ -324,6 +337,32 @@ export class DaemonServer {
 
   // ── endpoint handlers ───────────────────────────────────────────────────
 
+  /**
+   * The client for this API key, reused across rents.
+   *
+   * A cached client may be dead (the socket went away with its last session, or
+   * a rent failed on it) — never hand that out, it would stall the rent.
+   */
+  private _clientFor(apiKey: string): Client {
+    const cached = this._clients.get(apiKey);
+    if (cached) return cached;
+    const client = new Client(apiKey, connectOptions() as any);
+    this._clients.set(apiKey, client);
+    return client;
+  }
+
+  /** Drop the shared client once it has no live rentals left to serve. */
+  private async _maybeReleaseClient(client: Client): Promise<void> {
+    for (const entry of this._sessions.values()) {
+      if (entry.client === client) return; // still in use
+    }
+    for (const [apiKey, cached] of [...this._clients]) {
+      if (cached !== client) continue;
+      this._clients.delete(apiKey);
+      try { await client.disconnect(); } catch { /* ignore */ }
+    }
+  }
+
   private async _handleRent(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const apiKey = params.api_key as string;
     const schedule = params.schedule as number;
@@ -332,7 +371,7 @@ export class DaemonServer {
     const vaultRaw = params.vault as string | number | undefined;
     const slot = params.slot as number | undefined;
 
-    const client = await connect(apiKey, connectOptions());
+    const client = this._clientFor(apiKey);
     let fpData: boolean | Record<string, unknown> = true;
     if (fingerprintFrom) {
       const profile = JSON.parse(fs.readFileSync(fingerprintFrom, 'utf-8'));
@@ -469,6 +508,7 @@ export class DaemonServer {
     if (!entry) throw new SessionNotFound();
     await entry.browser.close();
     this._sessions.delete(sessionId);
+    await this._maybeReleaseClient(entry.client);
   }
 
   private async _handleChatSend(params: Record<string, unknown>): Promise<{ message_id: string }> {

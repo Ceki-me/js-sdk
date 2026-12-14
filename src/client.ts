@@ -67,9 +67,52 @@ export class Client {
   /** @internal */ _chatUrl: string;
   /** @internal */ _basicAuth: [string, string] | undefined;
   /** @internal */ _activeBrowsers: Map<string, Browser> = new Map();
-  /** @internal */ _p2p: WebRTCTransport | null = null;
+  /**
+   * @internal One WebRTC transport PER SESSION.
+   *
+   * A rental is per session (`session_id`), so the data channel is too: one
+   * client may hold several rentals at the same time (three browsers, or two
+   * slots of one browser plus another browser), and each has its own provider
+   * peer and its own ceki-cmd channel. A single shared transport meant the
+   * first rent got P2P and every later one silently stayed on the WS path —
+   * slower, and the path that broke whenever a second socket appeared.
+   */
+  /** @internal */ _p2pSessions: Map<string, WebRTCTransport> = new Map();
+  /** @internal Initialization locks, one per session. */
+  private _p2pInitializing: Set<string> = new Set();
+  /** @internal Last transport handed to each session (public accessor below). */
+  private _p2pLast: Map<string, WebRTCTransport> = new Map();
   /** @internal — HTTP vault surface, plain fetch (no relay) */
   readonly vault: ClientVault;
+
+  /**
+   * @internal Transport a session should use right now.
+   *
+   * The live one while its data channel is open (or its peer is connected),
+   * otherwise the last attempt for that session so `browser.send()` can learn
+   * the DC is cold and fall back to WS on its own. Undefined means P2P was
+   * never attempted for this session.
+   */
+  /** @internal */
+  p2pFor(sessionId: string): WebRTCTransport | null {
+    const live = this._p2pSessions.get(sessionId);
+    if (live) return live;
+    return this._p2pLast.get(sessionId) ?? null;
+  }
+
+  /** @internal Number of sessions currently on a live P2P transport. */
+  /** @internal */
+  get p2pSessionCount(): number {
+    return this._p2pSessions.size;
+  }
+
+  /** @internal */
+  private _dropP2p(sessionId: string, close = true): void {
+    const t = this._p2pSessions.get(sessionId);
+    if (!t) return;
+    this._p2pSessions.delete(sessionId);
+    if (close) t.close().catch(() => {});
+  }
 
   private _ws: WebSocket | null = null;
   /** @internal */ _apiUrl: string;
@@ -92,7 +135,6 @@ export class Client {
 
   // P2P WebRTC transport (primary, WS = fallback)
   private _p2pEnabled: boolean;
-  private _p2pInitializing = false;
   // ICE servers discovered from webrtc.answer (set by relay)
   private _p2pIceServers: RTCIceServer[] | null = null;
   private _p2pReady = false;
@@ -452,37 +494,38 @@ export class Client {
    */
   private async _startP2PFor(sessionId: string | null | undefined): Promise<void> {
     if (!this._p2pEnabled || !sessionId) return;
-    if (this._p2pReady) return;
+    const sid = String(sessionId);
+    // Per session, not per client: a second rental must get its own attempt
+    // even when the first one already has a live channel.
+    if (this._p2pSessions.has(sid) || this._p2pLast.has(sid)) return;
 
     if (this._p2pIceServers === null) {
       const servers = await this._fetchIceServers();
       if (servers !== null) this._p2pIceServers = servers;
     }
 
-    this._initP2P(String(sessionId)).catch((err) => {
+    this._initP2P(sid).catch((err) => {
       console.warn('p2p: init failed after match:', err);
     });
 
-    try {
-      await Promise.race([
-        this._p2pReadyPromise,
-        new Promise<void>((_, reject) =>
-          setTimeout(() => reject(new Error('P2P timeout')), P2P_RETRY_TOTAL_MS),
-        ),
-      ]);
-    } catch {
-      console.warn('p2p: transport not ready within ' + (P2P_RETRY_TOTAL_MS / 1000) + 's, CDP will use WS path');
+    // Wait only for THIS session's channel — a sibling session's readiness
+    // must not be reported as ours (it used to short-circuit on a shared flag).
+    const deadline = Date.now() + P2P_RETRY_TOTAL_MS;
+    while (Date.now() < deadline) {
+      if (this._p2pSessions.has(sid)) return;
+      await new Promise((r) => setTimeout(r, 100));
     }
+    console.warn('p2p: transport not ready within ' + (P2P_RETRY_TOTAL_MS / 1000) + 's, CDP will use WS path');
   }
 
   async close(): Promise<void> {
     this._closed = true;
 
-    // Close P2P transport first, then browsers
-    if (this._p2p !== null) {
-      await this._p2p.close();
-      this._p2p = null;
+    // Close every P2P transport first, then browsers
+    for (const transport of this._p2pSessions.values()) {
+      await transport.close().catch(() => {});
     }
+    this._p2pSessions.clear();
 
     // Close all active browsers
     const closePromises: Promise<void>[] = [];
@@ -518,11 +561,11 @@ export class Client {
 
   async disconnect(): Promise<void> {
     this._closed = true;
-    // Close P2P transport (disconnect WS but keep session)
-    if (this._p2p !== null) {
-      await this._p2p.close();
-      this._p2p = null;
+    // Close P2P transports (disconnect WS but keep session)
+    for (const transport of this._p2pSessions.values()) {
+      await transport.close().catch(() => {});
     }
+    this._p2pSessions.clear();
     this._activeBrowsers.clear();
     this._pendingRents.clear();
     this._pendingResumes.clear();
@@ -605,8 +648,12 @@ export class Client {
   private _scheduleReconnect(): void {
     if (this._closed || this._reconnecting) return;
     if (this._reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
-      // Reject all pending operations
+      // Every route to the browser is gone: the signaling socket could not be
+      // restored and with it the P2P handshake, so nothing can be commanded
+      // any more. A rental bills by the minute, so give up on the sessions
+      // instead of leaving the caller to notice and stop them by hand.
       const err = new ConnectionLost('Max reconnection attempts exceeded');
+      this._abandonSession('reconnect_exhausted');
       this._rejectAllPending(err);
       return;
     }
@@ -620,10 +667,18 @@ export class Client {
       if (this._closed) return;
       this._closeWs();
       this._connectResolve = () => {
-        // After reconnect, resume all active browsers
+        // After reconnect the old socket is gone from the relay's renter
+        // registry, so every held session must be reclaimed before the grace
+        // timer reaps it — otherwise commands keep going out while responses
+        // have nowhere to land.
         for (const browser of this._activeBrowsers.values()) {
           this._wsSend({ type: 'resume', session_id: browser.sessionId });
         }
+        // The P2P transport died with the socket: its DataChannel was bound to
+        // the old signaling exchange. Rebuild it and clear the per-browser
+        // WS-fallback flag, or the session stays on the slow WS path forever
+        // (`_p2pFallback` is permanent by design).
+        this._resumeP2pAfterReconnect();
       };
       this._connectReject = () => {
         // Reconnect failed, try again
@@ -632,6 +687,77 @@ export class Client {
       };
       this._openWs();
     }, delay);
+  }
+
+  /**
+   * Rebuild the P2P transport after a reconnect and re-arm WS fallback.
+   *
+   * The DataChannel belongs to the signaling exchange of the socket that died,
+   * so it is unusable once the socket is replaced. Browsers that fell back to
+   * WS (`_p2pFallback` is set permanently when a DC send fails) get one more
+   * chance: with a fresh transport the DC may well open this time.
+   */
+  private _resumeP2pAfterReconnect(): void {
+    if (!this._p2pEnabled) return;
+    const sessionIds = [...this._activeBrowsers.keys()];
+    if (sessionIds.length === 0) return;
+
+    for (const [sid, transport] of [...this._p2pSessions]) {
+      this._dropP2p(sid, false);
+      transport.close().catch(() => {});
+    }
+    for (const browser of this._activeBrowsers.values()) {
+      browser._p2pFallback = false;
+    }
+    this._p2pReady = false;
+    for (const sid of sessionIds) {
+      this._initP2P(sid).catch((err) => {
+        console.warn('p2p: re-init after reconnect failed:', err);
+      });
+    }
+  }
+
+  /**
+   * End every held rental because it can no longer be commanded.
+   *
+   * Called when both transports are gone (signaling socket unrecoverable and,
+   * with it, P2P). Closing needs the relay or the backend, and the relay is the
+   * thing that died — the backend `POST /api/sessions/:id/end` works over plain
+   * HTTPS, so the rental stops billing even when the socket never comes back.
+   * Local state is torn down either way: an unreachable session is not usable.
+   */
+  private _abandonSession(reason: string): void {
+    const sessionIds = [...this._activeBrowsers.keys()];
+    if (sessionIds.length === 0) return;
+    console.warn(`client: giving up on ${sessionIds.length} session(s) — ${reason}`);
+
+    for (const sid of sessionIds) {
+      const browser = this._activeBrowsers.get(sid);
+      // Stop local consumers first: no further commands should be issued.
+      browser?._markEnded(reason);
+      this._dropP2p(sid);
+      this._activeBrowsers.delete(sid);
+      this._endSessionOverHttp(sid, reason);
+    }
+  }
+
+  /** Best-effort backend-side stop; the relay path is already dead here. */
+  private _endSessionOverHttp(sessionId: string, reason: string): void {
+    const url = `${this._apiUrl}/api/sessions/${sessionId}/end`;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this._apiKey}` };
+    if (this._basicAuth) {
+      const enc = typeof Buffer !== 'undefined'
+        ? Buffer.from(`${this._basicAuth[0]}:${this._basicAuth[1]}`).toString('base64')
+        : btoa(`${this._basicAuth[0]}:${this._basicAuth[1]}`);
+      headers['X-Basic-Auth'] = `Basic ${enc}`;
+    }
+    fetch(url, { method: 'POST', headers, body: JSON.stringify({ reason }) })
+      .then((resp) => {
+        if (!resp.ok) console.warn(`client: session ${sessionId} end returned ${resp.status}`);
+      })
+      .catch((err) => {
+        console.warn(`client: session ${sessionId} end failed:`, (err as Error)?.message ?? err);
+      });
   }
 
   private _startHeartbeat(): void {
@@ -808,7 +934,8 @@ export class Client {
       // ── P2P WebRTC signaling ──────────────────────────────
 
       case 'webrtc.answer':
-        if (sessionId && this._p2p !== null) {
+        // Per session: another rental's channel must not receive this SDP.
+        if (sessionId && this.p2pFor(sessionId) !== null) {
           this._handleP2pAnswer(sessionId, msg);
         }
         break;
@@ -828,14 +955,18 @@ export class Client {
         break;
 
       case 'webrtc.ice_candidate':
-        if (this._p2p !== null) {
-          this._p2p.addIceCandidate({
-            candidate: String(msg.candidate ?? ''),
-            sdpMid: msg.sdp_mid != null ? String(msg.sdp_mid) : null,
-            sdpMLineIndex: msg.sdp_mline_index != null ? Number(msg.sdp_mline_index) : 0,
-          }).catch(() => {
-            // Silently skip invalid candidates
-          });
+        {
+          // Route to the session that owns the handshake, never to a sibling's.
+          const iceTransport = sessionId ? this.p2pFor(sessionId) : null;
+          if (iceTransport !== null) {
+            iceTransport.addIceCandidate({
+              candidate: String(msg.candidate ?? ''),
+              sdpMid: msg.sdp_mid != null ? String(msg.sdp_mid) : null,
+              sdpMLineIndex: msg.sdp_mline_index != null ? Number(msg.sdp_mline_index) : 0,
+            }).catch(() => {
+              // Silently skip invalid candidates
+            });
+          }
         }
         break;
 
@@ -1121,7 +1252,7 @@ export class Client {
     const sdp = String(msg.sdp ?? '');
     if (!sdp) return;
 
-    this._p2p?.setRemoteDescription(sdp, 'answer').catch((err) => {
+    this.p2pFor(sessionId)?.setRemoteDescription(sdp, 'answer').catch((err) => {
       console.warn('p2p: setRemoteDescription failed:', err);
     });
   }
@@ -1182,29 +1313,26 @@ export class Client {
   }
 
   private async _initP2P(sessionId: string): Promise<void> {
-    // If a previous _initP2P hung (e.g. createOffer never resolved after a
-    // raced rent) _p2pInitializing stays true forever and every later match
-    // silently returns here → no webrtc.offer ever goes out → no cmd DC →
-    // input dead. Reset the stuck flag so a NEW rent can re-init P2P.
-    if (this._p2pInitializing) {
-      const stuck = this._p2p === null;
-      if (!stuck) return; // a live transport already exists — don't touch it
+    // Initialization is per session. A stuck flag on one session must not
+    // block another, and a live channel on one must not cancel this one.
+    if (this._p2pInitializing.has(sessionId)) {
+      const stuck = !this._p2pSessions.has(sessionId);
+      if (!stuck) return; // this session already has a live transport
       console.log('[p2p-diag] _initP2P: previous init hung, resetting flag');
-      this._p2pInitializing = false;
     }
-    this._p2pInitializing = true;
+    this._p2pInitializing.add(sessionId);
 
     try {
-      // If a stale transport exists from a previous rent that never got its
-      // cmd DC open, reuse it would stall createOffer on a dead pc. Tear it
-      // down and build a fresh one so the offer always goes out.
-      if (this._p2p !== null) {
-        if (this._p2p.cmdDcOpen || this._p2p.isConnected) {
-          return; // genuinely live — keep it
+      // A stale transport from an earlier attempt for THIS session would stall
+      // createOffer on a dead pc. Rebuild so the offer always goes out.
+      const existing = this._p2pSessions.get(sessionId);
+      if (existing) {
+        if (existing.cmdDcOpen || existing.isConnected) {
+          return; // genuinely live for this session — keep it
         }
         console.log('[p2p-diag] _initP2P: stale transport, rebuilding');
-        await this._p2p.close().catch(() => {});
-        this._p2p = null;
+        this._p2pSessions.delete(sessionId);
+        await existing.close().catch(() => {});
       }
 
       // Merge discovered ICE servers with constructor defaults/environment.
@@ -1304,14 +1432,17 @@ export class Client {
         // Wire connection state callback for lifecycle monitoring
         attempt.onConnectionState = (state) => {
           if (state === 'failed') {
-            if (this._p2p !== null) {
-              this._p2p.close().catch(() => {});
-              this._p2p = null;
+            if (this._p2pSessions.get(sessionId) === attempt) {
+              this._p2pSessions.delete(sessionId);
             }
+            attempt.close().catch(() => {});
           }
         };
 
-        this._p2p = attempt;
+        // Register the attempt for THIS session before the handshake, so the
+        // IceCandidate/answer handlers of the same session can find it.
+        this._p2pLast.set(sessionId, attempt);
+        this._p2pSessions.set(sessionId, attempt);
         try {
           const offer = await attempt.createOffer();
           await this._wsSend({
@@ -1334,12 +1465,13 @@ export class Client {
             ),
           ]);
           this._p2pReady = true;
+          this._p2pSessions.set(sessionId, attempt);
           opened = true;
           break;
         } catch {
           console.warn('p2p: DC not open within ' + (P2P_RETRY_STEP_MS / 1000) + 's, retrying (budget to ' + (P2P_RETRY_TOTAL_MS / 1000) + 's)');
+          if (this._p2pSessions.get(sessionId) === attempt) this._p2pSessions.delete(sessionId);
           await attempt.close().catch(() => {});
-          this._p2p = null;
           if (Date.now() < deadline) await new Promise<void>((r) => setTimeout(r, 500));
         }
       }
@@ -1347,13 +1479,10 @@ export class Client {
         console.warn('p2p: P2P not established within ' + (P2P_RETRY_TOTAL_MS / 1000) + 's — WS fallback');
       }
     } catch (err) {
-      // Fallback: P2P failed, WS path continues to work
-      if (this._p2p !== null) {
-        await this._p2p.close().catch(() => {});
-        this._p2p = null;
-      }
+      // Fallback: P2P failed for this session, its WS path continues to work
+      this._dropP2p(sessionId);
     } finally {
-      this._p2pInitializing = false;
+      this._p2pInitializing.delete(sessionId);
       this._resolveP2pReady?.();
     }
   }
@@ -1367,11 +1496,13 @@ export class Client {
    * creates an answer, and sends the answer back.
    */
   private async _initP2PFromOffer(sessionId: string, msg: Record<string, unknown>): Promise<void> {
-    if (this._p2pInitializing) return;
-    this._p2pInitializing = true;
+    // Per session: a handshake already running for another rental must not
+    // swallow this one's offer.
+    if (this._p2pInitializing.has(sessionId)) return;
+    if (this._p2pSessions.has(sessionId)) return; // already initialized
+    this._p2pInitializing.add(sessionId);
 
     try {
-      if (this._p2p !== null) return; // already initialized
 
       const iceServers: RTCIceServer[] = this._p2pIceServers
         ?? (msg.ice_servers as RTCIceServer[] | undefined)
@@ -1427,15 +1558,14 @@ export class Client {
 
       // Wire connection state callback
       transport.onConnectionState = (state) => {
-        if (state === 'failed') {
-          if (this._p2p !== null) {
-            this._p2p.close().catch(() => {});
-            this._p2p = null;
-          }
+        if (state === 'failed' && this._p2pSessions.get(sessionId) === transport) {
+          this._p2pSessions.delete(sessionId);
+          transport.close().catch(() => {});
         }
       };
 
-      this._p2p = transport;
+      this._p2pLast.set(sessionId, transport);
+      this._p2pSessions.set(sessionId, transport);
 
       const sdp = String(msg.sdp ?? '');
       const answerSdp = await transport.createAnswer(sdp);
@@ -1459,17 +1589,14 @@ export class Client {
         this._p2pReady = true;
       } catch {
         console.warn('p2p: DC not open within 15s — P2P disabled, WS fallback');
+        this._p2pSessions.delete(sessionId);
         await transport.close().catch(() => {});
-        this._p2p = null;
       }
     } catch (err) {
-      // Fallback: P2P failed, WS path continues to work
-      if (this._p2p !== null) {
-        await this._p2p.close().catch(() => {});
-        this._p2p = null;
-      }
+      // Fallback: this session's WS path continues to work
+      this._dropP2p(sessionId);
     } finally {
-      this._p2pInitializing = false;
+      this._p2pInitializing.delete(sessionId);
       this._resolveP2pReady?.();
     }
   }

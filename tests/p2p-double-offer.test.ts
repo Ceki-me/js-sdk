@@ -77,7 +77,7 @@ describe('P2P offer handshake', () => {
     expect((offers[0] as Record<string, unknown>).ice_servers).toBeTruthy();
 
     // Only ONE ceki-cmd data channel may ever be created on the current pc.
-    const p2p = (client as unknown as { _p2p: WebRTCTransport | null })._p2p;
+    const p2p = (client as unknown as { _p2pLast: Map<string, WebRTCTransport> })._p2pLast.get('sess-double-offer');
     const cmdDc = (p2p as unknown as { _cmdDc: { label: string } | null })?._cmdDc;
     expect(cmdDc?.label).toBe('ceki-cmd');
 
@@ -106,7 +106,7 @@ describe('P2P offer handshake', () => {
 
     // Capture the pc identity of the first attempt, then advance past the 15s
     // DC timeout so the loop tears the transport down and builds a fresh one.
-    const firstPc = (client as unknown as { _p2p: WebRTCTransport | null })._p2p;
+    const firstPc = (client as unknown as { _p2pLast: Map<string, WebRTCTransport> })._p2pLast.get('sess-reoffer');
     const firstPcId = (firstPc as unknown as { _pc: { connectionState: string } | null })?._pc;
 
     await sleep(16000); // 15s DC timeout + 0.5s rebuild pause
@@ -118,7 +118,7 @@ describe('P2P offer handshake', () => {
     // The second offer must be on a NEW transport (fresh pc), NOT a duplicate
     // createOffer on the first pc (old bug: 2 offers on one pc within the
     // first attempt).
-    const secondPc = (client as unknown as { _p2p: WebRTCTransport | null })._p2p;
+    const secondPc = (client as unknown as { _p2pLast: Map<string, WebRTCTransport> })._p2pLast.get('sess-reoffer');
     const secondPcId = (secondPc as unknown as { _pc: { connectionState: string } | null })?._pc;
     expect(secondPcId).not.toBe(firstPcId);
 
