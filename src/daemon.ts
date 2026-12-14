@@ -181,6 +181,9 @@ const _ENDPOINTS: Record<string, string> = {
   '/profile/import': '_handleProfileImport',
   '/upload': '_handleUpload',
   '/request-captcha': '_handleRequestCaptcha',
+  '/vault/apply': '_handleVaultApply',
+  '/vault/save': '_handleVaultSave',
+  '/wait': '_handleWait',
 };
 
 function sendJson(res: http.ServerResponse, status: number, data: unknown): void {
@@ -443,6 +446,56 @@ export class DaemonServer {
     const entry = this._sessions.get(sessionId);
     if (!entry) throw new SessionNotFound();
     await entry.browser.switchTab();
+  }
+
+  /**
+   * Apply a vault session into a rental the daemon already holds.
+   *
+   * This is why the endpoint exists: the CLI used to open its OWN connection
+   * for `vault apply --session` (connect -> resume -> restore -> disconnect)
+   * while the daemon held the same rental. A second socket under one agent
+   * token is exactly what makes a renter's commands go out and its responses
+   * land nowhere, so the profile is replayed through the session's existing
+   * client instead.
+   */
+  private async _handleVaultApply(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const sessionId = params.session_id as string;
+    const vaultId = Number(params.vault_id);
+    if (!Number.isFinite(vaultId)) throw new Error('vault_id is required');
+    const entry = this._sessions.get(sessionId);
+    if (!entry) throw new SessionNotFound();
+    await entry.browser.vault.restore(vaultId);
+    return { ok: true, session_id: sessionId, vault_session_id: vaultId };
+  }
+
+  /** Snapshot the session's browser into a vault session, reusing its client. */
+  private async _handleVaultSave(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const sessionId = params.session_id as string;
+    const entry = this._sessions.get(sessionId);
+    if (!entry) throw new SessionNotFound();
+    const id = await entry.browser.vault.save({
+      label: (params.label as string | null) ?? null,
+      includeSessionStorage: params.include_session_storage !== false,
+      overwrite: Boolean(params.overwrite),
+      meta: params.meta as Record<string, unknown> | undefined,
+    });
+    return { ok: true, id, session_id: sessionId };
+  }
+
+  /**
+   * Block until the rental ends, on the daemon's own connection.
+   *
+   * `ceki wait` used to do this one-shot: a needless second socket opened for
+   * the whole lifetime of the rental, just to watch it finish.
+   */
+  private async _handleWait(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const sessionId = params.session_id as string;
+    const entry = this._sessions.get(sessionId);
+    if (!entry) throw new SessionNotFound();
+    const reason = await entry.browser.waitUntilEnded();
+    this._sessions.delete(sessionId);
+    await this._maybeReleaseClient(entry.client);
+    return { ended: true, reason };
   }
 
   private async _handleConfigure(params: Record<string, unknown>): Promise<void> {
