@@ -37,6 +37,16 @@ const PONG_TIMEOUT = 90000;
 const P2P_RETRY_STEP_MS = 15000;
 const P2P_RETRY_TOTAL_MS = 90000;
 
+// Re-arming P2P for a live session. A data channel can die mid-rent (provider
+// restart, ICE renegotiation); the session is then stuck on the WS path — slow,
+// and the path that breaks whenever a second socket appears. Giving up on P2P
+// must be bounded: a provider that cannot do P2P at all would otherwise be
+// re-tried for the whole rental. The periodic re-check while on WS is what
+// makes "fallback" a fallback instead of a verdict.
+const P2P_MAX_RETRIES_PER_SESSION = 5;
+const P2P_RETRY_COOLDOWN_MS = 20000;
+export const P2P_RECHECK_INTERVAL_MS = 60000;
+
 interface PendingRent {
   scheduleId: number;
   eventId: string | null;
@@ -80,6 +90,12 @@ export class Client {
   /** @internal */ _p2pSessions: Map<string, WebRTCTransport> = new Map();
   /** @internal Initialization locks, one per session. */
   private _p2pInitializing: Set<string> = new Set();
+  /**
+   * @internal Retry state per session: how many P2P attempts already failed
+   * without a working channel, and whether a session has given up on P2P.
+   */
+  private _p2pAttempts: Map<string, number> = new Map();
+  private _p2pGaveUp: Set<string> = new Set();
   /** @internal Last transport handed to each session (public accessor below). */
   private _p2pLast: Map<string, WebRTCTransport> = new Map();
   /** @internal — HTTP vault surface, plain fetch (no relay) */
@@ -106,6 +122,36 @@ export class Client {
     return this._p2pSessions.size;
   }
 
+  /**
+   * @internal Give this session another go at a P2P channel.
+   *
+   * A data channel that failed mid-rent left the session on the WS path for
+   * the rest of its life, and `_p2pFallback` is permanent by design — only a
+   * reconnect cleared them. Both are re-armed here, bounded by
+   * `P2P_MAX_RETRIES_PER_SESSION` so a provider that simply cannot do P2P is
+   * not hammered for the whole rental.
+   */
+  /** @internal */
+  _retryP2p(sessionId: string, reason: string): void {
+    if (!this._p2pEnabled || !this._activeBrowsers.has(sessionId)) return;
+    if (this._p2pGaveUp.has(sessionId)) return;
+    if (this._p2pSessions.has(sessionId)) return; // already has a live channel
+
+    const attempts = (this._p2pAttempts.get(sessionId) ?? 0) + 1;
+    if (attempts > P2P_MAX_RETRIES_PER_SESSION) {
+      this._p2pGaveUp.add(sessionId);
+      console.warn(`p2p: giving up on session ${sessionId} after ${attempts - 1} attempts (${reason}) — staying on WS`);
+      return;
+    }
+    this._p2pAttempts.set(sessionId, attempts);
+
+    const browser = this._activeBrowsers.get(sessionId);
+    if (browser) browser._p2pFallback = false;
+    this._p2pLast.delete(sessionId);
+    console.warn(`p2p: retry ${attempts}/${P2P_MAX_RETRIES_PER_SESSION} for session ${sessionId} (${reason})`);
+    this._initP2P(sessionId).catch(() => {});
+  }
+
   /** @internal */
   private _dropP2p(sessionId: string, close = true): void {
     const t = this._p2pSessions.get(sessionId);
@@ -123,6 +169,7 @@ export class Client {
   private _closed = false;
 
   private _pingTimer: ReturnType<typeof setInterval> | null = null;
+  private _p2pRecheckTimer: ReturnType<typeof setInterval> | null = null;
   private _pongTimer: ReturnType<typeof setTimeout> | null = null;
   private _lastPongAt = 0;
 
@@ -526,6 +573,8 @@ export class Client {
       await transport.close().catch(() => {});
     }
     this._p2pSessions.clear();
+    this._p2pAttempts.clear();
+    this._p2pGaveUp.clear();
 
     // Close all active browsers
     const closePromises: Promise<void>[] = [];
@@ -566,6 +615,8 @@ export class Client {
       await transport.close().catch(() => {});
     }
     this._p2pSessions.clear();
+    this._p2pAttempts.clear();
+    this._p2pGaveUp.clear();
     this._activeBrowsers.clear();
     this._pendingRents.clear();
     this._pendingResumes.clear();
@@ -593,6 +644,7 @@ export class Client {
       this._reconnecting = false;
       this._lastPongAt = Date.now();
       this._startHeartbeat();
+      this._startP2pRecheck();
 
       if (this._connectResolve) {
         this._connectResolve();
@@ -726,8 +778,10 @@ export class Client {
    * HTTPS, so the rental stops billing even when the socket never comes back.
    * Local state is torn down either way: an unreachable session is not usable.
    */
-  private _abandonSession(reason: string): void {
-    const sessionIds = [...this._activeBrowsers.keys()];
+  /** @internal Called by a Browser whose commands stopped being answered. */
+  /** @internal */
+  _abandonSession(reason: string, sessionId?: string): void {
+    const sessionIds = sessionId ? [sessionId] : [...this._activeBrowsers.keys()];
     if (sessionIds.length === 0) return;
     console.warn(`client: giving up on ${sessionIds.length} session(s) — ${reason}`);
 
@@ -736,6 +790,8 @@ export class Client {
       // Stop local consumers first: no further commands should be issued.
       browser?._markEnded(reason);
       this._dropP2p(sid);
+      this._p2pAttempts.delete(sid);
+      this._p2pGaveUp.delete(sid);
       this._activeBrowsers.delete(sid);
       this._endSessionOverHttp(sid, reason);
     }
@@ -760,6 +816,33 @@ export class Client {
       });
   }
 
+  /**
+   * Re-check P2P for sessions that are on the WS path.
+   *
+   * `_p2pFallback` used to be permanent: once a DC send failed, the session
+   * stayed on WS until the client reconnected (or forever, if the socket never
+   * dropped). A slow fallback is fine; a permanent one means a healthy rental
+   * runs degraded for hours. Bounded by the same per-session retry budget.
+   */
+  private _startP2pRecheck(): void {
+    this._stopP2pRecheck();
+    if (!this._p2pEnabled) return;
+    this._p2pRecheckTimer = setInterval(() => {
+      if (this._closed) return;
+      for (const sid of [...this._activeBrowsers.keys()]) {
+        if (this._p2pSessions.has(sid)) continue; // already on a live DC
+        this._retryP2p(sid, 'ws-recheck');
+      }
+    }, P2P_RECHECK_INTERVAL_MS);
+  }
+
+  private _stopP2pRecheck(): void {
+    if (this._p2pRecheckTimer) {
+      clearInterval(this._p2pRecheckTimer);
+      this._p2pRecheckTimer = null;
+    }
+  }
+
   private _startHeartbeat(): void {
     this._stopHeartbeat();
     this._pingTimer = setInterval(() => {
@@ -776,6 +859,7 @@ export class Client {
   }
 
   private _stopHeartbeat(): void {
+    this._stopP2pRecheck();
     if (this._pingTimer) {
       clearInterval(this._pingTimer);
       this._pingTimer = null;
@@ -1436,6 +1520,9 @@ export class Client {
               this._p2pSessions.delete(sessionId);
             }
             attempt.close().catch(() => {});
+            // The channel died mid-rent: retry it (bounded) instead of
+            // silently living on the WS path for the rest of the rental.
+            setTimeout(() => this._retryP2p(sessionId, 'dc-failed'), P2P_RETRY_COOLDOWN_MS);
           }
         };
 
@@ -1466,6 +1553,7 @@ export class Client {
           ]);
           this._p2pReady = true;
           this._p2pSessions.set(sessionId, attempt);
+          this._p2pAttempts.delete(sessionId);
           opened = true;
           break;
         } catch {
@@ -1561,6 +1649,7 @@ export class Client {
         if (state === 'failed' && this._p2pSessions.get(sessionId) === transport) {
           this._p2pSessions.delete(sessionId);
           transport.close().catch(() => {});
+          setTimeout(() => this._retryP2p(sessionId, 'dc-failed'), P2P_RETRY_COOLDOWN_MS);
         }
       };
 
