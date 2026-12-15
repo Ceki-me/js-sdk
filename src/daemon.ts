@@ -43,7 +43,6 @@ const SDK_VERSION: string = (() => {
 import type { Profile } from './types.js';
 
 const DAEMON_HOST = '127.0.0.1';
-const PID_FILE = '/tmp/ceki-daemon.pid';
 
 /** Shape of the daemon's unauthenticated GET /health reply. */
 export interface DaemonHealth {
@@ -57,8 +56,21 @@ export interface DaemonHealth {
   runtime?: string;
 }
 
+/**
+ * PID file path for *this* daemon, scoped by port.
+ *
+ * The old single `/tmp/ceki-daemon.pid` was shared by every daemon on the
+ * host, so a second one started under `CEKI_DAEMON_PORT` overwrote the file
+ * and `daemon stop` SIGTERMed the wrong process: the daemon actually serving
+ * requests kept running, rentals and all. Scoping by port keeps each
+ * daemon's file naming its own process.
+ */
+export function pidFileFor(port: number): string {
+  return `/tmp/ceki-daemon-${port}.pid`;
+}
+
 /** Resolve the daemon port from env (default 18777). */
-function daemonPort(): number {
+export function daemonPort(): number {
   return Number.parseInt(process.env.CEKI_DAEMON_PORT ?? '18777', 10);
 }
 
@@ -102,27 +114,21 @@ function connectOptions(): Partial<{ reconnect: boolean; apiUrl: string; relayUr
 
 // ── Health check ──────────────────────────────────────────────────────────
 
-/** Check if daemon is running via PID file + /health endpoint. */
+/**
+ * Check whether a daemon is running on *port*.
+ *
+ * `/health` alone decides. The PID file is a pointer for signalling a process,
+ * not a liveness signal: both SDKs and both installed versions have to agree on
+ * "is there a daemon here", and the Python daemon (like older node builds)
+ * writes the legacy single `/tmp/ceki-daemon.pid`, never the per-port file.
+ * Gating discovery on the per-port file made this answer `false` against a
+ * healthy Python daemon, so every caller silently fell back to one-shot.
+ */
 export async function isRunning(port?: number): Promise<boolean> {
-  if (!fs.existsSync(PID_FILE)) return false;
-  try {
-    const pid = Number.parseInt(fs.readFileSync(PID_FILE, 'utf-8').trim(), 10);
-    if (pid <= 0 || Number.isNaN(pid)) {
-      fs.rmSync(PID_FILE, { force: true });
-      return false;
-    }
-    // Check if process is alive (signal 0 on Unix)
-    try { process.kill(pid, 0); } catch { fs.rmSync(PID_FILE, { force: true }); return false; }
-  } catch {
-    fs.rmSync(PID_FILE, { force: true });
-    return false;
-  }
-  // Verify via /health endpoint
   try {
     const health = await checkHealth(port);
     return health?.ok === true;
   } catch {
-    fs.rmSync(PID_FILE, { force: true });
     return false;
   }
 }
@@ -222,14 +228,16 @@ export class DaemonServer {
   async start(): Promise<void> {
     if (this._httpd) throw new Error('daemon already started');
 
+    const pidFile = pidFileFor(this.port);
+
     // PID file — check for stale PID
-    if (fs.existsSync(PID_FILE)) {
+    if (fs.existsSync(pidFile)) {
       if (!(await isRunning(this.port))) {
         // Stale PID — clean up and continue
-        try { fs.rmSync(PID_FILE, { force: true }); } catch { /* ignore */ }
+        try { fs.rmSync(pidFile, { force: true }); } catch { /* ignore */ }
         process.stderr.write('daemon: removed stale PID file\n');
       } else {
-        throw new Error(`already running (pid ${fs.readFileSync(PID_FILE, 'utf-8').trim()})`);
+        throw new Error(`already running (pid ${fs.readFileSync(pidFile, 'utf-8').trim()})`);
       }
     }
 
@@ -239,7 +247,7 @@ export class DaemonServer {
       this._httpd.on('error', (err) => reject(err));
       this._httpd.listen(this.port, this.host, () => {
         // Write PID file
-        fs.writeFileSync(PID_FILE, String(process.pid));
+        fs.writeFileSync(pidFile, String(process.pid));
         process.stderr.write(`daemon started — ${this.host}:${this.port} (pid ${process.pid})\n`);
         resolve();
       });
@@ -269,7 +277,7 @@ export class DaemonServer {
     }
     // Remove PID file
     try {
-      fs.rmSync(PID_FILE, { force: true });
+      fs.rmSync(pidFileFor(this.port), { force: true });
     } catch {
       // ignore
     }

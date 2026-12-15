@@ -19,7 +19,7 @@ import { saveSession, loadSession, deleteSession, getLastSeenTs, updateLastSeenT
 import type { ConnectOptions, ChatMessage } from './types.js';
 import type { Browser } from './browser.js';
 import { cmdContract, cmdHire, cmdTimelog } from './contract-cli.js';
-import { DaemonServer, checkHealth, daemonVersion, isRunning } from './daemon.js';
+import { DaemonServer, checkHealth, daemonVersion, isRunning, pidFileFor } from './daemon.js';
 import { onDiskVersion, restartDaemon, syncDaemonVersion } from './daemon-sync.js';
 import { spawn } from 'node:child_process';
 
@@ -1354,31 +1354,39 @@ async function cmdDaemon(args: string[]): Promise<void> {
     }
     case 'stop': {
       const port = Number.parseInt(process.env.CEKI_DAEMON_PORT ?? '18777', 10);
+      let health: { ok?: boolean; pid?: number } | null = null;
       try {
         const resp = await fetch(`http://127.0.0.1:${port}/health`);
-        if (!resp.ok) {
-          err('daemon is not running', 'daemon');
-          process.exit(1);
-        }
+        if (resp.ok) health = await resp.json() as { ok?: boolean; pid?: number };
       } catch {
+        health = null;
+      }
+      if (health?.ok !== true) {
+        // Nothing answers on this port. A leftover PID file may name a
+        // recycled pid — signalling it could kill an unrelated process, so
+        // only clear the file.
+        try { fs.rmSync(pidFileFor(port), { force: true }); } catch { /* ignore */ }
         err('daemon is not running', 'daemon');
         process.exit(1);
       }
-      // Send SIGTERM to the daemon process
-      const pidFile = '/tmp/ceki-daemon.pid';
-      if (fs.existsSync(pidFile)) {
-        const pid = Number.parseInt(fs.readFileSync(pidFile, 'utf-8').trim(), 10);
-        if (pid && !Number.isNaN(pid)) {
-          process.kill(pid, 'SIGTERM');
-          // Wait briefly for shutdown
-          await new Promise((r) => setTimeout(r, 500));
-          out({ ok: true });
-          return;
-        }
+      // The pid to signal must be the one that answered /health. The PID file
+      // is per-port now, but two daemons can still race and the file is only
+      // a cache — health is authoritative (it is what decided "is running").
+      const pid = typeof health.pid === 'number' && health.pid > 0
+        ? health.pid
+        : Number.parseInt(
+            (() => { try { return fs.readFileSync(pidFileFor(port), 'utf-8').trim(); } catch { return ''; } })(),
+            10,
+          );
+      if (!pid || Number.isNaN(pid)) {
+        err('cannot determine the daemon pid', 'daemon');
+        process.exit(1);
       }
-      err('PID file not found, daemon may not be running', 'daemon');
-      process.exit(1);
-      break;
+      process.kill(pid, 'SIGTERM');
+      // Wait briefly for shutdown
+      await new Promise((r) => setTimeout(r, 500));
+      out({ ok: true, pid });
+      return;
     }
     case 'restart': {
       // Unconditional: the operator asked, so honour it even with sessions
