@@ -90,14 +90,18 @@ describe('DaemonServer', () => {
 
   it('creates PID file on start', async () => {
     await server.start();
-    const pidContent = fs.readFileSync('/tmp/ceki-daemon.pid', 'utf-8').trim();
+    // PID file is scoped by port — a single shared path let a second daemon
+    // overwrite it and `daemon stop` signal the wrong process.
+    const pidContent = fs
+      .readFileSync(`/tmp/ceki-daemon-${TEST_PORT}.pid`, 'utf-8')
+      .trim();
     expect(Number.parseInt(pidContent, 10)).toBeGreaterThan(0);
   });
 
   it('removes PID file on stop', async () => {
     await server.start();
     await server.stop();
-    expect(fs.existsSync('/tmp/ceki-daemon.pid')).toBe(false);
+    expect(fs.existsSync(`/tmp/ceki-daemon-${TEST_PORT}.pid`)).toBe(false);
   });
 
   it('start returns error when already running', async () => {
