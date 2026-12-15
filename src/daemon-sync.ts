@@ -13,10 +13,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
-import { checkHealth, daemonVersion } from './daemon.js';
+import { checkHealth, daemonVersion, daemonPort, pidFileFor } from './daemon.js';
 import type { DaemonHealth } from './daemon.js';
-
-const PID_FILE = '/tmp/ceki-daemon.pid';
 
 /** Version of the SDK that is *on disk* right now — what a restart would load. */
 export function onDiskVersion(): string {
@@ -187,7 +185,9 @@ export async function restartDaemon(opts: { quiet?: boolean } = {}): Promise<boo
     }
   }
 
-  try { fs.rmSync(PID_FILE, { force: true }); } catch { /* ignore */ }
+  // Only this daemon's own pointer. The legacy single path may belong to the
+  // Python daemon on the same host, and deleting it there loses its pid.
+  try { fs.rmSync(pidFileFor(daemonPort()), { force: true }); } catch { /* ignore */ }
 
   const child = inherited
     ? spawn(process.argv[0], [process.argv[1], 'daemon', 'start'], {

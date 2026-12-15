@@ -70,7 +70,7 @@ export function pidFileFor(port: number): string {
 }
 
 /** Resolve the daemon port from env (default 18777). */
-function daemonPort(): number {
+export function daemonPort(): number {
   return Number.parseInt(process.env.CEKI_DAEMON_PORT ?? '18777', 10);
 }
 
@@ -114,28 +114,21 @@ function connectOptions(): Partial<{ reconnect: boolean; apiUrl: string; relayUr
 
 // ── Health check ──────────────────────────────────────────────────────────
 
-/** Check if daemon is running via PID file + /health endpoint. */
+/**
+ * Check whether a daemon is running on *port*.
+ *
+ * `/health` alone decides. The PID file is a pointer for signalling a process,
+ * not a liveness signal: both SDKs and both installed versions have to agree on
+ * "is there a daemon here", and the Python daemon (like older node builds)
+ * writes the legacy single `/tmp/ceki-daemon.pid`, never the per-port file.
+ * Gating discovery on the per-port file made this answer `false` against a
+ * healthy Python daemon, so every caller silently fell back to one-shot.
+ */
 export async function isRunning(port?: number): Promise<boolean> {
-  const pidFile = pidFileFor(port ?? daemonPort());
-  if (!fs.existsSync(pidFile)) return false;
-  try {
-    const pid = Number.parseInt(fs.readFileSync(pidFile, 'utf-8').trim(), 10);
-    if (pid <= 0 || Number.isNaN(pid)) {
-      fs.rmSync(pidFile, { force: true });
-      return false;
-    }
-    // Check if process is alive (signal 0 on Unix)
-    try { process.kill(pid, 0); } catch { fs.rmSync(pidFile, { force: true }); return false; }
-  } catch {
-    fs.rmSync(pidFile, { force: true });
-    return false;
-  }
-  // Verify via /health endpoint
   try {
     const health = await checkHealth(port);
     return health?.ok === true;
   } catch {
-    fs.rmSync(pidFile, { force: true });
     return false;
   }
 }
