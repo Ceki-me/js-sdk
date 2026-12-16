@@ -715,6 +715,21 @@ export class WebRTCTransport {
     return this._cmdDc.readyState === 'open';
   }
 
+  /**
+   * Whether the capture channel (the ceki-capture DC that carries video
+   * frames) is open.
+   *
+   * Distinct from `cmdDcOpen`: the two channels open independently, and a
+   * renter can be receiving frames while the command channel has not come up
+   * yet (or vice versa). Diagnostics that ask "is P2P carrying frames?" must
+   * look at this one — checking `cmdDcOpen` reports "no P2P" for a session
+   * whose frames are arriving over the DataChannel.
+   */
+  get captureDcOpen(): boolean {
+    if (this._captureDc === null) return false;
+    return this._captureDc.readyState === 'open';
+  }
+
   /** Close the peer connection and cleanup. */
   async close(): Promise<void> {
     this._closed = true;

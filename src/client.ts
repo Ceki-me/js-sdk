@@ -1433,9 +1433,19 @@ export class Client {
       // (proxy/fingerprint/Chrome/extension), so the relay buffers our
       // webrtc.offer until the extension connects (~15-20s in dev). A single
       // fixed wait (< cold start) made P2P silently fall back to WS every
-      // time. Retry the whole offer→DC handshake on a 15s cadence, up to a
-      // 90s total budget, rebuilding the transport each round (a closed pc
-      // can't be reused).
+      // time. Re-send the offer on a 15s cadence, up to a 90s total budget.
+      //
+      // ONE transport for the whole budget — the offer is re-sent, not
+      // re-created. Rebuilding the peer connection each round (the previous
+      // shape) meant the provider's answer to round N could land on round N+1's
+      // fresh pc, where it was dropped as a stale answer: the offer side opened
+      // its data channels and streamed frames while the renter's transport
+      // stayed in `new`. One pc with one SDP keeps the answer and the offer
+      // paired by construction — there is nothing to match.
+      //
+      // Re-sending the SAME SDP is safe: it does not call createOffer again, so
+      // no second 'ceki-cmd' data channel appears (the old double-offer bug was
+      // a second createOffer, not a second send).
       const deadline = Date.now() + P2P_RETRY_TOTAL_MS;
 
       // Yield to the microtask queue BEFORE constructing the RTCPeerConnection.
@@ -1447,104 +1457,96 @@ export class Client {
       // no cmd DC → input dead.
       await Promise.resolve();
 
-      console.log('[p2p-diag] _initP2P: building transport inside retry loop');
+      const attempt = new WebRTCTransport({
+        iceServers,
+        iceTransportPolicy: (typeof process !== 'undefined'
+          && process.env.CEKI_ICE_TRANSPORT_POLICY === 'relay')
+          ? 'relay'
+          : undefined,
+      });
 
-      // The transport is created INSIDE the retry loop (one fresh pc per
-      // attempt). The pre-loop block that used to create + offer + send once
-      // and then re-offer on the SAME pc in the first loop iteration caused a
-      // DOUBLE webrtc.offer on one RTCPeerConnection: each createOffer()
-      // spawned a second 'ceki-cmd' data channel on the same pc, the host
-      // rebuilt its controller peer per offer, and the late answer for the
-      // first offer was dropped as 'stale answer ignored' while the second
-      // handshake never completed. Sending exactly one offer per attempt fixes
-      // the handshake: host answers the ONE offer, the DC opens, no stale-race.
+      // Wire ICE candidate callback → WS signaling
+      attempt.onIceCandidate = (candidate) => {
+        const payload: Record<string, unknown> = {
+          type: 'webrtc.ice_candidate',
+          session_id: sessionId,
+          candidate: candidate.candidate ?? '',
+          sdp_mid: candidate.sdpMid ?? null,
+          sdp_mline_index: candidate.sdpMLineIndex ?? 0,
+          fingerprint: attempt.localFingerprint ?? '',
+        };
+        try {
+          this._wsSend(payload);
+        } catch {
+          // Best-effort ICE candidate send
+        }
+      };
+
+      // Wire CDP message callback → route to active browser
+      attempt.onCdpMessage = (msg) => {
+        const cmdId = msg.id;
+        const method = String(msg.method ?? '');
+        const sid = String(msg.session_id ?? sessionId);
+        const browser = this._activeBrowsers.get(sid);
+        if (browser) {
+          if (cmdId != null) {
+            browser._onCdpResponse(msg, 'dc');
+          } else if (method) {
+            browser._onCdpEvent(msg);
+          }
+        }
+      };
+
+      // Wire capture-data callback → route video frames to the active browser.
+      attempt.onCaptureData = (msg) => {
+        const browser = this._activeBrowsers.get(sessionId);
+        if (browser) {
+          browser._onCaptureData(msg);
+        }
+      };
+
+      // Wire connection state callback for lifecycle monitoring
+      attempt.onConnectionState = (state) => {
+        if (state === 'failed') {
+          if (this._p2pSessions.get(sessionId) === attempt) {
+            this._p2pSessions.delete(sessionId);
+          }
+        attempt.close().catch(() => {});
+        // The channel died mid-rent: retry it (bounded) instead of
+        // silently living on the WS path for the rest of the rental.
+        setTimeout(() => this._retryP2p(sessionId, 'dc-failed'), P2P_RETRY_COOLDOWN_MS);
+      }
+      };
+
+      // Register the attempt for THIS session before the handshake, so the
+      // IceCandidate/answer handlers of the same session can find it.
+      this._p2pLast.set(sessionId, attempt);
+      this._p2pSessions.set(sessionId, attempt);
+
+      const offer = await attempt.createOffer();
+      const offerPayload = {
+        type: 'webrtc.offer' as const,
+        session_id: sessionId,
+        sdp: offer,
+        fingerprint: attempt.localFingerprint ?? '',
+        // The host needs TURN/STUN to create its RTCPeerConnection with
+        // working ICE. Without ice_servers in the offer the provider's peer
+        // is created STUN-only (private host candidates are filtered), so
+        // ICE never completes through NAT and the cmd data channel never
+        // opens. Mirror the legacy front: send the same ICE servers the
+        // renter prefetched.
+        ice_servers: iceServers,
+      };
+
       let opened = false;
       while (Date.now() < deadline) {
-        // Fresh transport per attempt (a closed pc can't be reused). The first
-        // iteration builds the initial pc; later iterations rebuild after the
-        // 15s DC-timeout. Callbacks are wired per-attempt so they close over
-        // THIS transport (its own localFingerprint / pending state), not a
-        // pre-loop prototype.
-        const attempt = new WebRTCTransport({
-          iceServers,
-          iceTransportPolicy: (typeof process !== 'undefined'
-            && process.env.CEKI_ICE_TRANSPORT_POLICY === 'relay')
-            ? 'relay'
-            : undefined,
-        });
-
-        // Wire ICE candidate callback → WS signaling
-        attempt.onIceCandidate = (candidate) => {
-          const payload: Record<string, unknown> = {
-            type: 'webrtc.ice_candidate',
-            session_id: sessionId,
-            candidate: candidate.candidate ?? '',
-            sdp_mid: candidate.sdpMid ?? null,
-            sdp_mline_index: candidate.sdpMLineIndex ?? 0,
-            fingerprint: attempt.localFingerprint ?? '',
-          };
-          try {
-            this._wsSend(payload);
-          } catch {
-            // Best-effort ICE candidate send
-          }
-        };
-
-        // Wire CDP message callback → route to active browser
-        attempt.onCdpMessage = (msg) => {
-          const cmdId = msg.id;
-          const method = String(msg.method ?? '');
-          const sid = String(msg.session_id ?? sessionId);
-          const browser = this._activeBrowsers.get(sid);
-          if (browser) {
-            if (cmdId != null) {
-              browser._onCdpResponse(msg, 'dc');
-            } else if (method) {
-              browser._onCdpEvent(msg);
-            }
-          }
-        };
-
-        // Wire capture-data callback → route video frames to the active browser.
-        attempt.onCaptureData = (msg) => {
-          const browser = this._activeBrowsers.get(sessionId);
-          if (browser) {
-            browser._onCaptureData(msg);
-          }
-        };
-
-        // Wire connection state callback for lifecycle monitoring
-        attempt.onConnectionState = (state) => {
-          if (state === 'failed') {
-            if (this._p2pSessions.get(sessionId) === attempt) {
-              this._p2pSessions.delete(sessionId);
-            }
-            attempt.close().catch(() => {});
-            // The channel died mid-rent: retry it (bounded) instead of
-            // silently living on the WS path for the rest of the rental.
-            setTimeout(() => this._retryP2p(sessionId, 'dc-failed'), P2P_RETRY_COOLDOWN_MS);
-          }
-        };
-
-        // Register the attempt for THIS session before the handshake, so the
-        // IceCandidate/answer handlers of the same session can find it.
-        this._p2pLast.set(sessionId, attempt);
-        this._p2pSessions.set(sessionId, attempt);
+        if (!opened) {
+          // Re-send the SAME offer (same SDP, same pc). Only the first send
+          // matters unless the provider was not yet listening — a cold-start
+          // provider misses the early ones and answers a later copy.
+          await this._wsSend(offerPayload);
+        }
         try {
-          const offer = await attempt.createOffer();
-          await this._wsSend({
-            type: 'webrtc.offer',
-            session_id: sessionId,
-            sdp: offer,
-            fingerprint: attempt.localFingerprint ?? '',
-            // The host needs TURN/STUN to create its RTCPeerConnection with
-            // working ICE. Without ice_servers in the offer the provider's peer
-            // is created STUN-only (private host candidates are filtered), so
-            // ICE never completes through NAT and the cmd data channel never
-            // opens. Mirror the legacy front: send the same ICE servers the
-            // renter prefetched.
-            ice_servers: iceServers,
-          });
           await Promise.race([
             attempt.waitForDcOpen(),
             new Promise<void>((_, reject) =>
@@ -1557,11 +1559,14 @@ export class Client {
           opened = true;
           break;
         } catch {
-          console.warn('p2p: DC not open within ' + (P2P_RETRY_STEP_MS / 1000) + 's, retrying (budget to ' + (P2P_RETRY_TOTAL_MS / 1000) + 's)');
-          if (this._p2pSessions.get(sessionId) === attempt) this._p2pSessions.delete(sessionId);
-          await attempt.close().catch(() => {});
-          if (Date.now() < deadline) await new Promise<void>((r) => setTimeout(r, 500));
+          console.warn('p2p: DC not open within ' + (P2P_RETRY_STEP_MS / 1000) + 's, re-sending offer (budget to ' + (P2P_RETRY_TOTAL_MS / 1000) + 's)');
         }
+      }
+      if (!opened) {
+        // Budget exhausted with no channel — release the pc; the WS path
+        // keeps the session usable.
+        if (this._p2pSessions.get(sessionId) === attempt) this._p2pSessions.delete(sessionId);
+        await attempt.close().catch(() => {});
       }
       if (!opened) {
         console.warn('p2p: P2P not established within ' + (P2P_RETRY_TOTAL_MS / 1000) + 's — WS fallback');
