@@ -29,22 +29,24 @@ afterEach(() => {
 });
 
 /**
- * Regression test for the DOUBLE-webrtc.offer bug.
+ * The cold-start retry must not duplicate the offer, nor tear down the peer
+ * connection that is still waiting for its answer.
  *
- * _initP2P used to create a transport, send offer#1, then re-enter the retry
- * loop which re-offered offer#2 on the SAME RTCPeerConnection. Each
- * createOffer() spawned a second 'ceki-cmd' data channel on one pc, the host
- * rebuilt its controller peer per offer, and the late answer for offer#1 was
- * dropped as 'stale answer ignored' while the second handshake never
- * completed → 60% of workers fell to WS fallback.
+ * History: a previous shape re-entered the retry loop and called createOffer()
+ * a second time on the SAME pc — which spawned a second 'ceki-cmd' data
+ * channel, and the host rebuilt its controller peer per offer. That was fixed
+ * by rebuilding the transport each round; but a fresh pc per round meant the
+ * provider's answer to round N could land on round N+1's pc and be dropped as
+ * a stale answer — the offer side opened its channels while the renter stayed
+ * in `new` (observed live: 41 frames sent, 0 received).
  *
- * After the fix: exactly ONE webrtc.offer per retry attempt, and createOffer()
- * never duplicates the ceki-cmd channel on one pc.
+ * Current shape: ONE transport per session, ONE createOffer, and a re-send of
+ * the same SDP on every timeout until the budget runs out. So the assertions
+ * below are: exactly one createOffer, the same SDP is re-sent, and the number
+ * of data channels does not grow.
  *
  * NOTE: real @roamhq/wrtc is used (createOffer/setLocalDescription are native
- * async), so we cannot drive the retry loop with fake timers — the native
- * completion never fires under fake timers. Instead we let the first attempt
- * run on real timers, snapshot what was SENT, then tear down.
+ * async), so we drive this on real timers.
  */
 describe('P2P offer handshake', () => {
   it('sends exactly one webrtc.offer per _initP2P attempt (no double offer)', async () => {
@@ -86,7 +88,7 @@ describe('P2P offer handshake', () => {
     p2pPromise.catch(() => {});
   });
 
-  it('sends a fresh offer on a NEW transport after the 15s DC timeout, not a duplicate on the same pc', async () => {
+  it('re-sends the SAME offer on the SAME pc after the 15s DC timeout (no second createOffer)', async () => {
     const client = new Client('test-key', {
       relayUrl: 'wss://relay.test/ws/agent',
       apiUrl: 'https://api.test/api',
@@ -98,29 +100,26 @@ describe('P2P offer handshake', () => {
     const p2pPromise = (client as unknown as { _initP2P: (s: string) => Promise<void> })
       ._initP2P('sess-reoffer');
 
-    // First attempt sends offer#1.
+    // First send: offer#1.
     await sleep(1500);
     const ws = MockWebSocket.last();
-    const firstAttemptOffers = ws.sent.filter((m: Record<string, unknown>) => m.type === 'webrtc.offer');
-    expect(firstAttemptOffers.length).toBe(1);
+    const firstOffers = ws.sent.filter((m: Record<string, unknown>) => m.type === 'webrtc.offer');
+    expect(firstOffers.length).toBe(1);
 
-    // Capture the pc identity of the first attempt, then advance past the 15s
-    // DC timeout so the loop tears the transport down and builds a fresh one.
     const firstPc = (client as unknown as { _p2pLast: Map<string, WebRTCTransport> })._p2pLast.get('sess-reoffer');
     const firstPcId = (firstPc as unknown as { _pc: { connectionState: string } | null })?._pc;
 
-    await sleep(16000); // 15s DC timeout + 0.5s rebuild pause
+    // Advance past one 15s DC timeout.
+    await sleep(16000);
 
     const offersAfter = ws.sent.filter((m: Record<string, unknown>) => m.type === 'webrtc.offer');
-    // attempt#1 (1) + attempt#2 (1) = 2 offers TOTAL.
     expect(offersAfter.length).toBe(2);
 
-    // The second offer must be on a NEW transport (fresh pc), NOT a duplicate
-    // createOffer on the first pc (old bug: 2 offers on one pc within the
-    // first attempt).
+    // Same pc, same SDP — a re-send, not a re-offer.
     const secondPc = (client as unknown as { _p2pLast: Map<string, WebRTCTransport> })._p2pLast.get('sess-reoffer');
     const secondPcId = (secondPc as unknown as { _pc: { connectionState: string } | null })?._pc;
-    expect(secondPcId).not.toBe(firstPcId);
+    expect(secondPcId).toBe(firstPcId);
+    expect(offersAfter[1].sdp).toBe(offersAfter[0].sdp);
 
     await client.close();
     p2pPromise.catch(() => {});
