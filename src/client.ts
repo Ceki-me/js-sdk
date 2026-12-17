@@ -123,6 +123,19 @@ export class Client {
   }
 
   /**
+   * @internal Whether this client's signaling socket can carry a message now.
+   *
+   * A cached client outlives its socket: after a reconnect gives up, or after
+   * `disconnect()`, the instance stays alive with `_ws` closed. Callers that
+   * reuse clients (the daemon) must be able to tell a live one from a husk
+   * instead of reading private fields.
+   */
+  /** @internal */
+  get isConnected(): boolean {
+    return !this._closed && this._ws !== null && this._ws.readyState === WebSocket.OPEN;
+  }
+
+  /**
    * @internal Give this session another go at a P2P channel.
    *
    * A data channel that failed mid-rent left the session on the WS path for

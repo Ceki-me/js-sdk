@@ -18,7 +18,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { Client } from './client.js';
 import type { Browser } from './browser.js';
-import { SessionNotFound } from './errors.js';
+import { ConnectionLost, SessionNotFound, TimeoutError } from './errors.js';
 
 /**
  * Version of the SDK this process loaded, read from the published manifest.
@@ -349,17 +349,49 @@ export class DaemonServer {
   // ── endpoint handlers ───────────────────────────────────────────────────
 
   /**
-   * The client for this API key, reused across rents.
+   * A connected client for this API key, reused across rents.
    *
-   * A cached client may be dead (the socket went away with its last session, or
-   * a rent failed on it) — never hand that out, it would stall the rent.
+   * A cached client may be a husk — the socket went away when its last session
+   * ended, or a reconnect gave up — and a husk answers every rent with
+   * `ConnectionLost('WebSocket not connected')` without touching the network.
+   * Hand it out only while it is actually connected; otherwise open a fresh
+   * one. A `new Client(...)` without `_connect()` has `_ws = null` and fails
+   * exactly like that, which is why clients come from `Client.create()`.
    */
-  private _clientFor(apiKey: string): Client {
+  private async _clientFor(apiKey: string): Promise<Client> {
     const cached = this._clients.get(apiKey);
-    if (cached) return cached;
-    const client = new Client(apiKey, connectOptions() as any);
+    if (cached?.isConnected) return cached;
+    if (cached) {
+      this._clients.delete(apiKey);
+      // A disconnected client with no sessions is a husk (its reconnect, if
+      // any, has nothing to bring back) — tear it down so its timers stop.
+      // One that still holds sessions is mid-reconnect; leave it alone and
+      // let it recover its own sessions while the new rent gets a fresh socket.
+      if (!this._clientInUse(cached)) {
+        try { await cached.disconnect(); } catch { /* ignore */ }
+      }
+    }
+    const client = await Client.create(apiKey, connectOptions());
     this._clients.set(apiKey, client);
     return client;
+  }
+
+  /**
+   * Drop a shared client whose socket went half-dead.
+   *
+   * Mirrors the python daemon: a rent that timed out or lost its connection
+   * may still have a socket the relay no longer routes through (no close
+   * frame, pongs keep coming), so every later rent through it would hang or
+   * fail again. Its sessions are unreachable too — discarding them here is a
+   * registry cleanup, not a browser stop: the relay/backend side already gave
+   * up on them.
+   */
+  private async _dropClient(apiKey: string, client: Client): Promise<void> {
+    if (this._clients.get(apiKey) === client) this._clients.delete(apiKey);
+    for (const [sid, entry] of [...this._sessions]) {
+      if (entry.client === client) this._sessions.delete(sid);
+    }
+    try { await client.disconnect(); } catch { /* ignore */ }
   }
 
   /** Drop the shared client once it has no live rentals left to serve. */
@@ -382,7 +414,7 @@ export class DaemonServer {
     const vaultRaw = params.vault as string | number | undefined;
     const slot = params.slot as number | undefined;
 
-    const client = this._clientFor(apiKey);
+    let client = await this._clientFor(apiKey);
     let fpData: boolean | Record<string, unknown> = true;
     if (fingerprintFrom) {
       const profile = JSON.parse(fs.readFileSync(fingerprintFrom, 'utf-8'));
@@ -393,7 +425,31 @@ export class DaemonServer {
       const asNum = Number(vaultRaw);
       vault = Number.isNaN(asNum) ? (JSON.parse(String(vaultRaw)) as Record<string, unknown>) : asNum;
     }
-    const browser = await client.rent(schedule, { human: null, fingerprint: fpData, mode, vault, slot });
+    const rentOpts = { human: null, fingerprint: fpData, mode, vault, slot };
+    let browser: Browser;
+    try {
+      browser = await client.rent(schedule, rentOpts);
+    } catch (e) {
+      if (!(e instanceof ConnectionLost || e instanceof TimeoutError)) {
+        // An ordinary refusal (provider_offline, busy, …): the socket is fine,
+        // keep it. Only a client that is already disconnected is a husk worth
+        // dropping — and never one that still serves live sessions.
+        if (!client.isConnected && !this._clientInUse(client)) await this._dropClient(apiKey, client);
+        throw e;
+      }
+      // ConnectionLost on a cached client means its socket was gone before the
+      // send; TimeoutError means the relay stopped routing rent/match through
+      // it. Either way the client is not healthy — recreate and retry ONCE on a
+      // fresh connection, like the python daemon does.
+      await this._dropClient(apiKey, client);
+      client = await this._clientFor(apiKey);
+      try {
+        browser = await client.rent(schedule, rentOpts);
+      } catch (e2) {
+        await this._dropClient(apiKey, client);
+        throw e2;
+      }
+    }
     this._sessions.set(browser.sessionId, { client, browser });
     return {
       session_id: browser.sessionId,
@@ -402,6 +458,14 @@ export class DaemonServer {
       slot: slot ?? null,
       vault_session_id: browser._vaultSessionId,
     };
+  }
+
+  /** True if any live session in the registry is served by this client. */
+  private _clientInUse(client: Client): boolean {
+    for (const entry of this._sessions.values()) {
+      if (entry.client === client) return true;
+    }
+    return false;
   }
 
   private async _handleNavigate(params: Record<string, unknown>): Promise<Record<string, unknown>> {
