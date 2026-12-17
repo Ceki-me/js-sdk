@@ -1471,6 +1471,13 @@ Commands:
   daemon stop            Stop daemon gracefully
   daemon status          Check if daemon is running
 
+  provider run --token T [--name N] [--source auto|hub|ghcr|build] [--env-file PATH]
+               [--env K=V]... [--proxy URL] [--daemon] [--max-sessions N]
+               [--cdp-start N] [--display-start N] ...  (docker image iwedmak/provider, GHCR fallback)
+  provider ls [--json] | logs <name> | down <name|--all> | rm <name>
+  autoupdater install|uninstall|status|run|logs   Background SDK + image updater (systemd)
+  update [--check]       One manual autoupdater tick
+
   vault list [--json] [--per-page N]
   vault get ID [--json] [-o FILE]
   vault save FILE [--id ID] [--label L] [--meta '<JSON>']
@@ -1568,6 +1575,28 @@ async function main(): Promise<void> {
   const command = argv[0];
   const rest = argv.slice(1);
 
+  // Lazy install of the autoupdater service on the first CLI run. Only for
+  // the INSTALLED package (a global/local `@ceki/sdk` in node_modules) — a
+  // CLI run from a git checkout or a build worktree must never register a
+  // host service pointing at that checkout. The marker file records a
+  // successful install so the check stays a single stat() per invocation.
+  if (
+    command !== 'autoupdater'
+    && process.env.CEKI_AUTOUPDATER_DISABLE !== '1'
+    && /(?:^|[\\/])node_modules[\\/]@ceki[\\/]sdk[\\/]/.test(process.argv[1] ?? '')
+  ) {
+    try {
+      const marker = path.join(os.homedir(), '.ceki', '.autoupdater-installed');
+      if (!fs.existsSync(marker)) {
+        const { lazyEnsureInstalled } = await import('./autoupdater.js');
+        if (await lazyEnsureInstalled()) {
+          fs.mkdirSync(path.dirname(marker), { recursive: true });
+          fs.writeFileSync(marker, `${new Date().toISOString()} ${process.argv[1]}\n`, 'utf-8');
+        }
+      }
+    } catch { /* never block the CLI on the autoupdater */ }
+  }
+
   if (command === 'contract') {
     process.exitCode = await cmdContract(rest);
     return;
@@ -1582,6 +1611,21 @@ async function main(): Promise<void> {
   }
   if (command === 'daemon') {
     await cmdDaemon(rest);
+    return;
+  }
+  if (command === 'provider') {
+    const { cmdProvider } = await import('./provider-cli.js');
+    process.exitCode = await cmdProvider(rest);
+    return;
+  }
+  if (command === 'autoupdater') {
+    const { cmdAutoupdater } = await import('./autoupdater-cli.js');
+    process.exitCode = await cmdAutoupdater(rest);
+    return;
+  }
+  if (command === 'update') {
+    const { cmdUpdate } = await import('./autoupdater-cli.js');
+    process.exitCode = await cmdUpdate(rest);
     return;
   }
   if (command === 'vault') {
