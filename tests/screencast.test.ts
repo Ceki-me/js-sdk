@@ -17,12 +17,14 @@ vi.mock('../src/state.js', () => ({
 // RTCPeerConnection. The transport-level reassembly itself is covered in
 // tests/webrtc-chunk.test.ts.
 vi.mock('../src/webrtc.js', () => ({
-  WebRTCTransport: vi.fn().mockImplementation(() => ({
-    createOffer: vi.fn().mockResolvedValue('v=0'),
-    localFingerprint: 'fp',
-    waitForDcOpen: vi.fn().mockResolvedValue(undefined),
-    close: vi.fn().mockResolvedValue(undefined),
-  })),
+  WebRTCTransport: vi.fn().mockImplementation(function () {
+    return {
+      createOffer: vi.fn().mockResolvedValue('v=0'),
+      localFingerprint: 'fp',
+      waitForDcOpen: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+  }),
 }));
 
 import { Browser } from '../src/browser.js';
