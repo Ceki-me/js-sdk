@@ -2,16 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [main, "feature/**"]
+    branches: [master, main, "feature/**"]
   pull_request:
-    branches: [main]
+    branches: [master, main]
 
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: [20, 22]
+        node-version: [22, 24]
 
     steps:
       - uses: actions/checkout@v4
