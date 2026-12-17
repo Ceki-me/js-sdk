@@ -1,7 +1,6 @@
 // CLI handlers for `ceki autoupdater …` and `ceki update`.
 import {
   DEFAULT_INTERVAL_SEC,
-  UNIT_PATH,
   installedVersion,
   latestNpmVersion,
   installService,
@@ -10,6 +9,8 @@ import {
   systemdAvailable,
   tick,
   uninstallService,
+  unitNameFor,
+  unitPathFor,
 } from './autoupdater.js';
 
 function out(data: unknown): void {
@@ -58,7 +59,7 @@ async function cmdInstall(argv: string[]): Promise<number> {
     return 1;
   }
   const res = await installService({ intervalSec });
-  out({ ok: res.ok, detail: res.detail, unit: UNIT_PATH });
+  out({ ok: res.ok, detail: res.detail, unit: unitPathFor() });
   return res.ok ? 0 : 1;
 }
 
@@ -72,11 +73,11 @@ async function cmdStatus(): Promise<number> {
   const unit = systemdAvailable()
     ? (await (async () => {
       const { execCapture } = await import('./provider.js');
-      const r = await execCapture('systemctl', ['is-active', 'ceki-autoupdater.service'], { timeoutMs: 10_000 });
+      const r = await execCapture('systemctl', ['is-active', unitNameFor()], { timeoutMs: 10_000 });
       return r.stdout.trim() || 'unknown';
     })())
     : 'systemd unavailable';
-  out({ unit: UNIT_PATH, active: unit, version: (await import('./autoupdater.js')).installedVersion() });
+  out({ unit: unitPathFor(), active: unit, version: installedVersion() });
   return 0;
 }
 

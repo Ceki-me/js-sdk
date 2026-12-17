@@ -131,3 +131,78 @@ describe('autoupdater unit per contour', () => {
     expect(unitNameFor('/tmp/ceki-other')).not.toBe(a);
   });
 });
+
+describe('QA findings: contour guards in stop, unit env, own-CLI restart', () => {
+  it('unit content carries the contour env (port, API, relay)', async () => {
+    setEnv('CEKI_HOME', '/tmp/ceki-dev-home');
+    setEnv('CEKI_DAEMON_PORT', '18778');
+    setEnv('CEKI_API_URL', 'https://dev-api.example.test');
+    setEnv('CEKI_RELAY_URL', 'wss://dev-relay.example.test/ws/agent');
+    const { unitContent } = await import('../src/autoupdater.js');
+    const content = unitContent('/usr/bin/node', '/x/cli.js', 900, '/tmp/ceki-dev-home');
+    expect(content).toContain('Environment=CEKI_HOME=/tmp/ceki-dev-home');
+    expect(content).toContain('Environment=CEKI_DAEMON_PORT=18778');
+    expect(content).toContain('Environment=CEKI_API_URL=https://dev-api.example.test');
+    expect(content).toContain('Environment=CEKI_RELAY_URL=wss://dev-relay.example.test/ws/agent');
+  });
+
+  it('daemonSessionCount ignores a daemon of another contour', async () => {
+    setEnv('CEKI_API_URL', 'https://dev-api.example.test');
+    const fetcher = (async () => ({
+      ok: true, status: 200,
+      json: async () => ({ ok: true, sessions: 1, api_url: 'https://api.ceki.me' }),
+    })) as never;
+    const { daemonSessionCount } = await import('../src/autoupdater.js');
+    expect(await daemonSessionCount(fetcher)).toBeNull();
+  });
+
+  it('restartSdkDaemon restarts via this CLI (node + script), never bare ceki', async () => {
+    const { restartSdkDaemon } = await import('../src/autoupdater.js');
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+    const runner = (async (cmd: string, args: string[]) => {
+      calls.push({ cmd, args });
+      return { code: 0, stdout: '', stderr: '' };
+    }) as never;
+    await restartSdkDaemon(runner);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe(process.execPath);
+    expect(calls[0].args).toEqual([process.argv[1], 'daemon', 'restart']);
+  });
+});
+
+describe('QA finding 3: js daemon stop refuses a foreign-contour daemon', () => {
+  it('does not signal a daemon that serves another contour', async () => {
+    const { execFile, spawn } = await import('node:child_process');
+    const cli = path.resolve(__dirname, '../dist/cli.js');
+    // Stand-in for the daemon process: a separate child, so a regression here
+    // kills the child and not the vitest worker running the test.
+    const holder = spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000)'], { stdio: 'ignore' });
+    // Fake daemon claiming the PROD contour while this CLI is configured dev.
+    const d = await fakeDaemon({ api_url: 'https://api.ceki.me', pid: holder.pid });
+    try {
+      const res = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
+        execFile('node', [cli, 'daemon', 'stop'], {
+          env: {
+            ...process.env,
+            CEKI_DAEMON_PORT: String(d.port),
+            CEKI_API_URL: 'https://dev-api.example.test',
+            CEKI_HOME: '/tmp/ceki-dev-home',
+            CEKI_AUTOUPDATER_DISABLE: '1',
+          },
+          timeout: 5000,
+        }, (err, _stdout, stderr) => {
+          resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stderr: String(stderr) });
+        });
+      });
+      expect(res.code).toBe(6);
+      expect(res.stderr).toContain('another contour');
+      // still answering — not killed
+      const h = await fetch(`http://127.0.0.1:${d.port}/health`);
+      expect(h.ok).toBe(true);
+      expect(holder.exitCode).toBeNull();
+    } finally {
+      await d.close();
+      holder.kill('SIGKILL');
+    }
+  });
+});

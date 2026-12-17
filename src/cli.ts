@@ -1354,12 +1354,21 @@ async function cmdDaemon(args: string[]): Promise<void> {
     }
     case 'stop': {
       const port = Number.parseInt(process.env.CEKI_DAEMON_PORT ?? '18777', 10);
-      let health: { ok?: boolean; pid?: number } | null = null;
+      let health: { ok?: boolean; pid?: number; api_url?: string; runtime?: string; version?: string } | null = null;
       try {
         const resp = await fetch(`http://127.0.0.1:${port}/health`);
-        if (resp.ok) health = await resp.json() as { ok?: boolean; pid?: number };
+        if (resp.ok) health = await resp.json() as { ok?: boolean; pid?: number; api_url?: string; runtime?: string; version?: string };
       } catch {
         health = null;
+      }
+      // Never stop a daemon of another contour: it serves a different API
+      // (prod vs dev) and its pid is not ours to signal.
+      if (health?.ok === true && !sameContour({ ok: true, api_url: health.api_url })) {
+        err(
+          `daemon on this port serves ${health.api_url} (another contour) — not stopping it`,
+          'daemon',
+        );
+        process.exit(6);
       }
       if (health?.ok !== true) {
         // Nothing answers on this port. A leftover PID file may name a

@@ -33,6 +33,7 @@ import {
   type ProviderSpec,
 } from './provider.js';
 import { cekiHome } from './state.js';
+import { sameContour } from './daemon.js';
 
 export const DEFAULT_INTERVAL_SEC = 900; // 15 min
 export const UPDATE_WAIT_SEC = 300;
@@ -140,8 +141,10 @@ export async function daemonSessionCount(fetcher: typeof fetch = fetch): Promise
     const port = Number.parseInt(process.env.CEKI_DAEMON_PORT ?? '18777', 10);
     const resp = await fetcher(`http://127.0.0.1:${port}/health`);
     if (!resp.ok) return null;
-    const data = await resp.json() as { ok?: boolean; sessions?: number };
+    const data = await resp.json() as { ok?: boolean; sessions?: number; api_url?: string };
     if (data.ok !== true) return null;
+    // A daemon of another contour is not ours to count or disturb.
+    if (!sameContour({ ok: true, api_url: data.api_url })) return null;
     return typeof data.sessions === 'number' ? data.sessions : null;
   } catch {
     return null;
@@ -162,7 +165,10 @@ export async function installNpmPackage(version: string, runner: typeof execCapt
 
 /** Restart the SDK daemon (if present) so it loads the new build. */
 export async function restartSdkDaemon(runner: typeof execCapture = execCapture): Promise<boolean> {
-  const r = await runner('ceki', ['daemon', 'restart'], { timeoutMs: 30_000 });
+  // Restart the daemon using THIS CLI (same node + same script), never the
+  // `ceki` found on PATH: in a dev contour PATH's ceki is the prod install
+  // and `daemon restart` would hit the prod daemon.
+  const r = await runner(process.execPath, [process.argv[1], 'daemon', 'restart'], { timeoutMs: 30_000 });
   return r.code === 0;
 }
 
@@ -466,7 +472,25 @@ export function systemdAvailable(): boolean {
 }
 
 /** The ExecStart line for the unit — this CLI, `autoupdater run`. */
-export function unitContent(nodePath: string, cliPath: string, intervalSec = DEFAULT_INTERVAL_SEC, home: string = cekiHome()): string {
+/** Contour env lines for the unit: CEKI_HOME + port + API/relay URLs (when set). */
+export function unitEnvLines(env: NodeJS.ProcessEnv = process.env, home: string = cekiHome()): string[] {
+  const lines = [`Environment=CEKI_AUTOUPDATER=1`, `Environment=CEKI_HOME=${home}`];
+  const port = env.CEKI_DAEMON_PORT ?? '18777';
+  lines.push(`Environment=CEKI_DAEMON_PORT=${port}`);
+  for (const key of ['CEKI_API_URL', 'CEKI_RELAY_URL', 'CEKI_CHAT_URL'] as const) {
+    const v = env[key];
+    if (v && v.trim()) lines.push(`Environment=${key}=${v.trim()}`);
+  }
+  return lines;
+}
+
+export function unitContent(
+  nodePath: string,
+  cliPath: string,
+  intervalSec = DEFAULT_INTERVAL_SEC,
+  home: string = cekiHome(),
+  env: NodeJS.ProcessEnv = process.env,
+): string {
   return `[Unit]
 Description=ceki SDK + provider image autoupdater
 After=network-online.target
@@ -476,8 +500,7 @@ Type=simple
 ExecStart=${nodePath} ${cliPath} autoupdater run --interval ${intervalSec}
 Restart=always
 RestartSec=30
-Environment=CEKI_AUTOUPDATER=1
-Environment=CEKI_HOME=${home}
+${unitEnvLines(env, home).join('\n')}
 
 [Install]
 WantedBy=multi-user.target
