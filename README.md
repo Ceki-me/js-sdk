@@ -300,6 +300,27 @@ npm install -g @ceki/sdk
 | Variable | Required | Purpose |
 |---|---|---|
 | `CEKI_API_KEY` | yes | Agent token (`ag_...`) |
+| `CEKI_HOME` | no | State root (default `~/.ceki`): sessions, `providers.json`, autoupdater log/marker |
+| `CEKI_DAEMON_PORT` | no | Daemon port (default `18777`) — set per contour |
+| `CEKI_API_URL` / `CEKI_RELAY_URL` | no | API/relay base URLs (default prod) — set for a dev contour |
+
+#### Prod and dev on one host
+
+A daemon rents through the URL it was started with, so a CLI must not route
+at a daemon of another contour. The daemon reports its contour in `/health`
+(`api_url`) and the CLI ignores a daemon whose `api_url` differs from its own.
+
+Give a dev contour its own state directory, port and URLs:
+
+```bash
+export CEKI_HOME=$HOME/.ceki-dev
+export CEKI_DAEMON_PORT=18778
+export CEKI_API_URL=https://dev-api.example.test
+export CEKI_RELAY_URL=wss://dev-relay.example.test/ws/agent
+```
+
+Prod needs nothing — the defaults are prod. The autoupdater unit is also
+derived from `CEKI_HOME`, so a dev autoupdater never fights the prod unit.
 
 ### Quick start
 
@@ -411,6 +432,56 @@ account happened to invoke it.
 
 Set `CEKI_DAEMON_NO_AUTOUPDATE=1` to manage the daemon yourself. Daemons older
 than this feature report no version at all, which also counts as stale.
+
+#### Provider (run a browser provider)
+
+Turn this machine into a provider: the CLI pulls the published provider image
+(`iwedmak/provider` on Docker Hub, `ghcr.io/ceki-me/docker-browser` as a
+fallback; `--source build` for a local docker-browser checkout) and runs it
+**detached**, recording the instance in `~/.ceki/providers.json` (absolute
+env-file path, extra env, proxy and daemon flags — everything needed to
+recreate it on update).
+
+| Command | Description |
+|---|---|
+| `provider run --token T [--name N] [--source auto\|hub\|ghcr\|build] [--build-dir DIR] [--env-file PATH] [--env K=V]… [--proxy URL] [--proxy-bypass EXTRA] [--daemon] [--max-sessions N] [--daemon-port N] [--cdp-start N] [--display-start N] [--persist] [--storage-key K] [--viewport WxH] [--relay-url URL] [--api-url URL] [--verbose]` | Pull, start detached, record in the registry |
+| `provider ls [--json]` | List registered instances and whether their container is running |
+| `provider logs NAME [--tail N]` | Container logs |
+| `provider down NAME` / `provider down --all` | Stop and unregister |
+| `provider rm NAME` | Same as `down` |
+
+`--env-file` is stored by absolute path and re-used on every recreate, so the
+env values are not lost when the autoupdater rolls a container to a new image.
+`--relay-url` / `--api-url` are dev-only explicit overrides (not forwarded by
+default).
+
+#### Autoupdater
+
+Installed with the SDK as a host service (`ceki-autoupdater.service`; a lazy
+install happens on the first CLI run when npm skipped the postinstall script).
+Every 15 minutes, independently:
+
+- **SDK package** — compares the installed version with `registry.npmjs.org`;
+  installs a newer one and restarts the daemon only when the daemon holds no
+  live sessions. Failures retry next tick, silently.
+- **Provider images** — compares each tag's digest with the running
+  container's; skips a digest that already failed 3 times until the tag moves;
+  defers while the provider has active rentals (`/api/browser/sessions`) or
+  they cannot be verified; pulls, recreates with the saved parameters, waits
+  up to 300 s for running+online (`/api/browser/me`), rolls back on failure
+  and reports to `POST /api/user/notification` (best-effort, never fatal).
+  Stopped providers are not restarted.
+
+| Command | Description |
+|---|---|
+| `autoupdater install [--interval SEC]` | Install/enable the systemd service (default 900 s) |
+| `autoupdater uninstall` | Remove the service |
+| `autoupdater status` | Unit path, active state, installed version |
+| `autoupdater run [--interval SEC] [--once]` | Run the loop in the foreground |
+| `autoupdater logs [--tail N]` | Tail `~/.ceki/autoupdater.log` |
+| `update [--check]` | One manual tick (or just print installed vs latest) |
+
+`CEKI_AUTOUPDATER_DISABLE=1` turns the service off.
 
 #### Browser control
 

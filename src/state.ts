@@ -50,12 +50,27 @@ export function isNode(): boolean {
   return typeof proc?.getBuiltinModule === 'function';
 }
 
+/**
+ * Root directory for SDK state (sessions, providers registry, config, logs).
+ *
+ * `CEKI_HOME` overrides the default `~/.ceki` so two contours (prod and dev)
+ * on one host keep separate state: sessions and the provider registry are
+ * keyed by ids that exist in different databases and would otherwise collide.
+ */
+export function cekiHome(): string {
+  const env = (globalThis as {
+    process?: { env?: Record<string, string | undefined> };
+  }).process?.env;
+  if (env && env.CEKI_HOME && env.CEKI_HOME.trim()) return env.CEKI_HOME.trim();
+  return nodeRequire().path.join(nodeRequire().os.homedir(), '.ceki');
+}
+
 function statePath(node: { fs: NodeFs; path: NodePath; os: NodeOs }, sid: string): string {
-  return node.path.join(node.os.homedir(), '.ceki', 'sessions', `${sid}.json`);
+  return node.path.join(cekiHome(), 'sessions', `${sid}.json`);
 }
 
 function mkStateDir(node: { fs: NodeFs; path: NodePath; os: NodeOs }): void {
-  const dir = node.path.join(node.os.homedir(), '.ceki', 'sessions');
+  const dir = node.path.join(cekiHome(), 'sessions');
   node.fs.mkdirSync(dir, { recursive: true });
 }
 

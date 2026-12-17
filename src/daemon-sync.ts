@@ -13,7 +13,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
-import { checkHealth, daemonVersion, daemonPort, pidFileFor } from './daemon.js';
+import { checkHealth, daemonVersion, daemonPort, pidFileFor, sameContour } from './daemon.js';
 import type { DaemonHealth } from './daemon.js';
 
 /** Version of the SDK that is *on disk* right now — what a restart would load. */
@@ -55,6 +55,8 @@ export async function syncDaemonVersion(opts: {
 
   const health = await probe();
   if (!health?.ok) return false;  // not running — nothing to sync
+  // A daemon of another contour on this port is not ours to sync.
+  if (!sameContour(health)) return false;
 
   const running = daemonVersion(health);
   const wanted = onDiskVersion();
@@ -152,6 +154,14 @@ export function captureDaemonEnv(pid: number): NodeJS.ProcessEnv | null {
 /** Stop the daemon (if any) and start the on-disk build. */
 export async function restartDaemon(opts: { quiet?: boolean } = {}): Promise<boolean> {
   const health = await checkHealth();
+  if (health?.ok === true && !sameContour(health)) {
+    if (!opts.quiet) {
+      process.stderr.write(
+        'the daemon on this port belongs to another contour (api_url mismatch) — not restarting it\n',
+      );
+    }
+    return false;
+  }
   const pid = health?.pid;
 
   // Read the old daemon's identity BEFORE signalling it. Reading it after the

@@ -15,17 +15,17 @@ import {
   ConnectionLost,
   TransportError,
 } from './errors.js';
-import { saveSession, loadSession, deleteSession, getLastSeenTs, updateLastSeenTs } from './state.js';
+import { saveSession, loadSession, deleteSession, getLastSeenTs, updateLastSeenTs, cekiHome } from './state.js';
 import type { ConnectOptions, ChatMessage } from './types.js';
 import type { Browser } from './browser.js';
 import { cmdContract, cmdHire, cmdTimelog } from './contract-cli.js';
-import { DaemonServer, checkHealth, daemonVersion, isRunning, pidFileFor } from './daemon.js';
+import { DaemonServer, checkHealth, daemonVersion, isRunning, pidFileFor, sameContour } from './daemon.js';
 import { onDiskVersion, restartDaemon, syncDaemonVersion } from './daemon-sync.js';
 import { spawn } from 'node:child_process';
 
 /** Load ~/.ceki/config KEY=VALUE lines into process.env (env wins). Silently skip if missing. */
 function loadConfig(): void {
-  const configPath = path.join(os.homedir(), '.ceki', 'config');
+  const configPath = path.join(cekiHome(), 'config');
   let content: string;
   try {
     content = fs.readFileSync(configPath, 'utf-8');
@@ -1354,12 +1354,21 @@ async function cmdDaemon(args: string[]): Promise<void> {
     }
     case 'stop': {
       const port = Number.parseInt(process.env.CEKI_DAEMON_PORT ?? '18777', 10);
-      let health: { ok?: boolean; pid?: number } | null = null;
+      let health: { ok?: boolean; pid?: number; api_url?: string; runtime?: string; version?: string } | null = null;
       try {
         const resp = await fetch(`http://127.0.0.1:${port}/health`);
-        if (resp.ok) health = await resp.json() as { ok?: boolean; pid?: number };
+        if (resp.ok) health = await resp.json() as { ok?: boolean; pid?: number; api_url?: string; runtime?: string; version?: string };
       } catch {
         health = null;
+      }
+      // Never stop a daemon of another contour: it serves a different API
+      // (prod vs dev) and its pid is not ours to signal.
+      if (health?.ok === true && !sameContour({ ok: true, api_url: health.api_url })) {
+        err(
+          `daemon on this port serves ${health.api_url} (another contour) — not stopping it`,
+          'daemon',
+        );
+        process.exit(6);
       }
       if (health?.ok !== true) {
         // Nothing answers on this port. A leftover PID file may name a
@@ -1421,6 +1430,9 @@ async function cmdDaemon(args: string[]): Promise<void> {
           // caller can tell "stale" from "unknown build".
           stale: running !== wanted,
           sessions: health.sessions ?? null,
+          // Which contour the daemon serves, and whether it matches this CLI.
+          api_url: health.api_url ?? null,
+          same_contour: sameContour(health),
         });
       } else {
         out({ running: false });
@@ -1470,6 +1482,13 @@ Commands:
   daemon restart         Restart it (picks up a newly installed SDK version)
   daemon stop            Stop daemon gracefully
   daemon status          Check if daemon is running
+
+  provider run --token T [--name N] [--source auto|hub|ghcr|build] [--env-file PATH]
+               [--env K=V]... [--proxy URL] [--daemon] [--max-sessions N]
+               [--cdp-start N] [--display-start N] ...  (docker image iwedmak/provider, GHCR fallback)
+  provider ls [--json] | logs <name> | down <name|--all> | rm <name>
+  autoupdater install|uninstall|status|run|logs   Background SDK + image updater (systemd)
+  update [--check]       One manual autoupdater tick
 
   vault list [--json] [--per-page N]
   vault get ID [--json] [-o FILE]
@@ -1568,6 +1587,28 @@ async function main(): Promise<void> {
   const command = argv[0];
   const rest = argv.slice(1);
 
+  // Lazy install of the autoupdater service on the first CLI run. Only for
+  // the INSTALLED package (a global/local `@ceki/sdk` in node_modules) — a
+  // CLI run from a git checkout or a build worktree must never register a
+  // host service pointing at that checkout. The marker file records a
+  // successful install so the check stays a single stat() per invocation.
+  if (
+    command !== 'autoupdater'
+    && process.env.CEKI_AUTOUPDATER_DISABLE !== '1'
+    && /(?:^|[\\/])node_modules[\\/]@ceki[\\/]sdk[\\/]/.test(process.argv[1] ?? '')
+  ) {
+    try {
+      const marker = path.join(cekiHome(), '.autoupdater-installed');
+      if (!fs.existsSync(marker)) {
+        const { lazyEnsureInstalled } = await import('./autoupdater.js');
+        if (await lazyEnsureInstalled()) {
+          fs.mkdirSync(path.dirname(marker), { recursive: true });
+          fs.writeFileSync(marker, `${new Date().toISOString()} ${process.argv[1]}\n`, 'utf-8');
+        }
+      }
+    } catch { /* never block the CLI on the autoupdater */ }
+  }
+
   if (command === 'contract') {
     process.exitCode = await cmdContract(rest);
     return;
@@ -1582,6 +1623,21 @@ async function main(): Promise<void> {
   }
   if (command === 'daemon') {
     await cmdDaemon(rest);
+    return;
+  }
+  if (command === 'provider') {
+    const { cmdProvider } = await import('./provider-cli.js');
+    process.exitCode = await cmdProvider(rest);
+    return;
+  }
+  if (command === 'autoupdater') {
+    const { cmdAutoupdater } = await import('./autoupdater-cli.js');
+    process.exitCode = await cmdAutoupdater(rest);
+    return;
+  }
+  if (command === 'update') {
+    const { cmdUpdate } = await import('./autoupdater-cli.js');
+    process.exitCode = await cmdUpdate(rest);
     return;
   }
   if (command === 'vault') {
