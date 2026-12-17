@@ -10,7 +10,14 @@
  *   attempt (or only on exhaustion, when configured);
  * - SDK install failures are retried next tick and never notify.
  */
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeAll } from 'vitest';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+// Never write to the real ~/.ceki/autoupdater.log from unit tests.
+beforeAll(() => {
+  process.env.CEKI_AUTOUPDATER_LOG = path.join(os.tmpdir(), `ceki-autoupdater-test-${process.pid}.log`);
+});
 import {
   MAX_ATTEMPTS_PER_DIGEST,
   isNewer,

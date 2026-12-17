@@ -52,11 +52,16 @@ export interface TickReport {
   providers: Array<{ name: string; action: string; detail?: string }>;
 }
 
+export function logPath(): string {
+  return process.env.CEKI_AUTOUPDATER_LOG
+    ?? path.join(os.homedir(), '.ceki', 'autoupdater.log');
+}
+
 export function logLine(msg: string): void {
   try {
-    const dir = path.join(os.homedir(), '.ceki');
-    fs.mkdirSync(dir, { recursive: true });
-    fs.appendFileSync(path.join(dir, 'autoupdater.log'), `${new Date().toISOString()} ${msg}\n`);
+    const file = logPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${new Date().toISOString()} ${msg}\n`);
   } catch { /* best-effort */ }
 }
 
