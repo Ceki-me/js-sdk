@@ -17,6 +17,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFile } from 'node:child_process';
+import { cekiHome } from './state.js';
 
 /** Docker Hub image (primary). */
 export const DEFAULT_IMAGE = 'iwedmak/provider:latest';
@@ -124,7 +125,7 @@ export class ProviderError extends Error {
 }
 
 export function registryPath(): string {
-  return path.join(os.homedir(), '.ceki', 'providers.json');
+  return path.join(cekiHome(), 'providers.json');
 }
 
 export function loadRegistry(): ProviderSpec[] {

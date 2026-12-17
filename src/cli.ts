@@ -15,17 +15,17 @@ import {
   ConnectionLost,
   TransportError,
 } from './errors.js';
-import { saveSession, loadSession, deleteSession, getLastSeenTs, updateLastSeenTs } from './state.js';
+import { saveSession, loadSession, deleteSession, getLastSeenTs, updateLastSeenTs, cekiHome } from './state.js';
 import type { ConnectOptions, ChatMessage } from './types.js';
 import type { Browser } from './browser.js';
 import { cmdContract, cmdHire, cmdTimelog } from './contract-cli.js';
-import { DaemonServer, checkHealth, daemonVersion, isRunning, pidFileFor } from './daemon.js';
+import { DaemonServer, checkHealth, daemonVersion, isRunning, pidFileFor, sameContour } from './daemon.js';
 import { onDiskVersion, restartDaemon, syncDaemonVersion } from './daemon-sync.js';
 import { spawn } from 'node:child_process';
 
 /** Load ~/.ceki/config KEY=VALUE lines into process.env (env wins). Silently skip if missing. */
 function loadConfig(): void {
-  const configPath = path.join(os.homedir(), '.ceki', 'config');
+  const configPath = path.join(cekiHome(), 'config');
   let content: string;
   try {
     content = fs.readFileSync(configPath, 'utf-8');
@@ -1421,6 +1421,9 @@ async function cmdDaemon(args: string[]): Promise<void> {
           // caller can tell "stale" from "unknown build".
           stale: running !== wanted,
           sessions: health.sessions ?? null,
+          // Which contour the daemon serves, and whether it matches this CLI.
+          api_url: health.api_url ?? null,
+          same_contour: sameContour(health),
         });
       } else {
         out({ running: false });
@@ -1586,7 +1589,7 @@ async function main(): Promise<void> {
     && /(?:^|[\\/])node_modules[\\/]@ceki[\\/]sdk[\\/]/.test(process.argv[1] ?? '')
   ) {
     try {
-      const marker = path.join(os.homedir(), '.ceki', '.autoupdater-installed');
+      const marker = path.join(cekiHome(), '.autoupdater-installed');
       if (!fs.existsSync(marker)) {
         const { lazyEnsureInstalled } = await import('./autoupdater.js');
         if (await lazyEnsureInstalled()) {

@@ -18,6 +18,8 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { Client } from './client.js';
 import type { Browser } from './browser.js';
+import { cekiHome } from './state.js';
+import { resolveConfig } from './config.js';
 import { ConnectionLost, SessionNotFound, TimeoutError } from './errors.js';
 
 /**
@@ -54,6 +56,12 @@ export interface DaemonHealth {
   sessions?: number;
   /** Owning SDK ('node' | 'python'); absent on pre-upgrade daemons. */
   runtime?: string;
+  /**
+   * API base URL the daemon serves (its contour: prod vs dev). Absent on
+   * daemons that predate the field. A CLI must not route through a daemon
+   * of another contour — the daemon's URL decides where the rent goes.
+   */
+  api_url?: string;
 }
 
 /**
@@ -76,7 +84,7 @@ export function daemonPort(): number {
 
 /** Load ~/.ceki/config KEY=VALUE lines into process.env (env wins). */
 function loadConfig(): void {
-  const configPath = path.join(os.homedir(), '.ceki', 'config');
+  const configPath = path.join(cekiHome(), 'config');
   let content: string;
   try {
     content = fs.readFileSync(configPath, 'utf-8');
@@ -127,10 +135,41 @@ function connectOptions(): Partial<{ reconnect: boolean; apiUrl: string; relayUr
 export async function isRunning(port?: number): Promise<boolean> {
   try {
     const health = await checkHealth(port);
-    return health?.ok === true;
+    if (health?.ok !== true) return false;
+    return sameContour(health);
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether a daemon serves the same contour as this CLI (same API base URL).
+ *
+ * Prod and dev run their daemons on the same host. A daemon rents through
+ * the URL it was started with, not the caller's — so routing a dev CLI at a
+ * prod daemon silently sends the rent to prod. Returns true for daemons
+ * that do not report `api_url` (pre-field builds): they cannot prove a
+ * mismatch.
+ */
+export function sameContour(health: DaemonHealth | null): boolean {
+  const got = health?.api_url;
+  if (!got) return true;
+  const want = normalizeApiUrl(resolveConfig().apiUrl);
+  const have = normalizeApiUrl(String(got));
+  if (have === want) return true;
+  if (!_contourWarned) {
+    _contourWarned = true;
+    process.stderr.write(
+      `daemon on this port serves ${have} (contour mismatch: this CLI is configured for ${want}) — ignoring it\n`,
+    );
+  }
+  return false;
+}
+
+let _contourWarned = false;
+
+function normalizeApiUrl(u: string): string {
+  return u.trim().replace(/\/+$/, '');
 }
 
 /**
@@ -304,6 +343,8 @@ export class DaemonServer {
           // restarts a python daemon as a node one (or the reverse) and changes
           // the implementation under the operator.
           runtime: 'node',
+          // The contour this daemon serves (its resolved API base URL).
+          api_url: resolveConfig().apiUrl,
         });
         return;
       }

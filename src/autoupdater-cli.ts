@@ -94,7 +94,7 @@ async function cmdLogs(argv: string[]): Promise<number> {
   const fs = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
-  const file = path.join(os.homedir(), '.ceki', 'autoupdater.log');
+  const file = path.join((await import('./state.js')).cekiHome(), 'autoupdater.log');
   try {
     const lines = fs.readFileSync(file, 'utf-8').split('\n').filter(Boolean).slice(-tail);
     process.stdout.write(lines.join('\n') + '\n');

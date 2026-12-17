@@ -32,12 +32,33 @@ import {
   saveRegistry,
   type ProviderSpec,
 } from './provider.js';
+import { cekiHome } from './state.js';
 
 export const DEFAULT_INTERVAL_SEC = 900; // 15 min
 export const UPDATE_WAIT_SEC = 300;
 export const MAX_ATTEMPTS_PER_DIGEST = 3;
 export const UNIT_NAME = 'ceki-autoupdater.service';
 export const UNIT_PATH = `/etc/systemd/system/${UNIT_NAME}`;
+
+/**
+ * Systemd unit for the current contour.
+ *
+ * Prod (`~/.ceki`, API `api.ceki.me`) keeps the base name; any other
+ * `CEKI_HOME` gets its own unit (`ceki-autoupdater-<hash>.service`) so a dev
+ * autoupdater never fights the prod one over the same unit or the same SDK
+ * package. The hash is derived from the home path — stable across restarts.
+ */
+export function unitNameFor(home: string = cekiHome()): string {
+  const base = path.join(os.homedir(), '.ceki');
+  if (path.resolve(home) === path.resolve(base)) return UNIT_NAME;
+  let h = 0;
+  for (let i = 0; i < home.length; i++) h = ((h * 31) + home.charCodeAt(i)) >>> 0;
+  return `ceki-autoupdater-${h.toString(16).padStart(8, '0')}.service`;
+}
+
+export function unitPathFor(home: string = cekiHome()): string {
+  return `/etc/systemd/system/${unitNameFor(home)}`;
+}
 
 const NPM_REGISTRY = 'https://registry.npmjs.org/@ceki/sdk/latest';
 const PYPI_REGISTRY = 'https://pypi.org/pypi/ceki-sdk/json';
@@ -54,7 +75,7 @@ export interface TickReport {
 
 export function logPath(): string {
   return process.env.CEKI_AUTOUPDATER_LOG
-    ?? path.join(os.homedir(), '.ceki', 'autoupdater.log');
+    ?? path.join(cekiHome(), 'autoupdater.log');
 }
 
 export function logLine(msg: string): void {
@@ -445,7 +466,7 @@ export function systemdAvailable(): boolean {
 }
 
 /** The ExecStart line for the unit — this CLI, `autoupdater run`. */
-export function unitContent(nodePath: string, cliPath: string, intervalSec = DEFAULT_INTERVAL_SEC): string {
+export function unitContent(nodePath: string, cliPath: string, intervalSec = DEFAULT_INTERVAL_SEC, home: string = cekiHome()): string {
   return `[Unit]
 Description=ceki SDK + provider image autoupdater
 After=network-online.target
@@ -456,6 +477,7 @@ ExecStart=${nodePath} ${cliPath} autoupdater run --interval ${intervalSec}
 Restart=always
 RestartSec=30
 Environment=CEKI_AUTOUPDATER=1
+Environment=CEKI_HOME=${home}
 
 [Install]
 WantedBy=multi-user.target
@@ -469,26 +491,30 @@ export async function installService(opts: { intervalSec?: number; runner?: type
   if (!systemdAvailable()) {
     return { ok: false, detail: 'systemd not available — run `ceki autoupdater run` under your own supervisor' };
   }
+  const unitPath = unitPathFor();
+  const unitName = unitNameFor();
   try {
-    fs.mkdirSync(path.dirname(UNIT_PATH), { recursive: true });
-    fs.writeFileSync(UNIT_PATH, content, 'utf-8');
+    fs.mkdirSync(path.dirname(unitPath), { recursive: true });
+    fs.writeFileSync(unitPath, content, 'utf-8');
   } catch (e) {
-    return { ok: false, detail: `cannot write ${UNIT_PATH}: ${e instanceof Error ? e.message : String(e)}` };
+    return { ok: false, detail: `cannot write ${unitPath}: ${e instanceof Error ? e.message : String(e)}` };
   }
   const reload = await runner('systemctl', ['daemon-reload'], { timeoutMs: 20_000 });
   if (reload.code !== 0) return { ok: false, detail: `systemctl daemon-reload: ${reload.stderr.trim()}` };
-  const enable = await runner('systemctl', ['enable', '--now', UNIT_NAME], { timeoutMs: 30_000 });
+  const enable = await runner('systemctl', ['enable', '--now', unitName], { timeoutMs: 30_000 });
   if (enable.code !== 0) return { ok: false, detail: `systemctl enable: ${enable.stderr.trim()}` };
-  return { ok: true, detail: `installed ${UNIT_NAME}` };
+  return { ok: true, detail: `installed ${unitName}` };
 }
 
 export async function uninstallService(runner: typeof execCapture = execCapture): Promise<{ ok: boolean; detail: string }> {
+  const unitPath = unitPathFor();
+  const unitName = unitNameFor();
   if (systemdAvailable()) {
-    await runner('systemctl', ['disable', '--now', UNIT_NAME], { timeoutMs: 30_000 });
+    await runner('systemctl', ['disable', '--now', unitName], { timeoutMs: 30_000 });
   }
-  try { fs.rmSync(UNIT_PATH, { force: true }); } catch { /* ignore */ }
+  try { fs.rmSync(unitPath, { force: true }); } catch { /* ignore */ }
   await runner('systemctl', ['daemon-reload'], { timeoutMs: 20_000 });
-  return { ok: true, detail: `removed ${UNIT_NAME}` };
+  return { ok: true, detail: `removed ${unitName}` };
 }
 
 /** One loop iteration: tick + wait interval. Used by `autoupdater run`. */
@@ -512,9 +538,11 @@ export async function runLoop(opts: { intervalSec?: number; once?: boolean; deps
  */
 export async function lazyEnsureInstalled(runner: typeof execCapture = execCapture): Promise<boolean> {
   if (!systemdAvailable()) return false;
-  if (fs.existsSync(UNIT_PATH)) {
+  const unitPath = unitPathFor();
+  const unitName = unitNameFor();
+  if (fs.existsSync(unitPath)) {
     // Unit exists: make sure it's enabled (a reinstall may have rewritten it).
-    const active = await runner('systemctl', ['is-enabled', UNIT_NAME], { timeoutMs: 10_000 });
+    const active = await runner('systemctl', ['is-enabled', unitName], { timeoutMs: 10_000 });
     if (active.code === 0 && active.stdout.trim() === 'enabled') return true;
     const res = await installService({ runner });
     return res.ok;
