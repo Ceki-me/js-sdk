@@ -220,8 +220,17 @@ export class Browser {
         });
       } else {
         // WS path (fallback — used before P2P connects, when forced off,
-        // or after a DC failure for this session)
-        this._sendRaw(wsMsg);
+        // or after a DC failure for this session). A synchronous throw means
+        // the command never left this process: undo the pending entry and its
+        // timer, otherwise the timer would later fire as a phantom timeout
+        // and count toward `_onCommandTimeout`'s give-up streak.
+        try {
+          this._sendRaw(wsMsg);
+        } catch (e) {
+          clearTimeout(timer);
+          this._pendingCdp.delete(id);
+          reject(e as Error);
+        }
       }
     });
   }
@@ -260,7 +269,18 @@ export class Browser {
       if (pending) {
         pending._cdpTransport = 'ws';
       }
-      this._sendRaw(wsMsg);
+      try {
+        this._sendRaw(wsMsg);
+      } catch (e) {
+        // Same as the WS path in send(): a sync throw means the command was
+        // never sent — clear its pending entry and timer, fail the caller now.
+        const p = this._pendingCdp.get(id);
+        if (p) {
+          clearTimeout(p.timer);
+          this._pendingCdp.delete(id);
+          p.reject(e as Error);
+        }
+      }
     }
   }
 
@@ -1427,8 +1447,13 @@ export class Browser {
     this._pendingCdp.delete(id);
     this._failedCommands = 0;
 
-    if (msg.ok === false) {
-      const error = msg.error as Record<string, unknown> | undefined;
+    // Two error envelopes exist: the relay WS echo says `{ok: false, error}`,
+    // while the extension's P2P DataChannel reply is `{type:'cdp-response',
+    // id, error}` with NO `ok` field. Reading only `ok === false` treated a
+    // DC failure (blocked method, no_session, cdp_unrecoverable) as success
+    // and resolved `null` — a silent wrong answer that depended on transport.
+    const error = msg.error as Record<string, unknown> | undefined;
+    if (msg.ok === false || error != null) {
       pending.reject(new Error(String(error?.message ?? error?.code ?? 'CDP error')));
     } else {
       pending.resolve(msg.result ?? null);

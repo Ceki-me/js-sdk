@@ -56,6 +56,28 @@ interface PendingRent {
   opts?: RentOptions;
 }
 
+/**
+ * Find the pending rent a relay message belongs to.
+ *
+ * Order matters: an `event_id` that the relay bound to a *different* schedule
+ * means the `rent_pending` frames arrived out of order (the relay handles
+ * rents asynchronously) and the binding is crossed — trust `schedule_id` over
+ * it. Otherwise the eventId is authoritative, then the schedule (oldest
+ * pending first: two workers may rent the same schedule concurrently, the
+ * idempotent resume answers both with the same session).
+ */
+function _matchPendingRent(
+  pendings: PendingRent[],
+  eventId: string,
+  scheduleId: number,
+): number {
+  const byEvent = eventId ? pendings.findIndex((p) => p.eventId === eventId) : -1;
+  if (byEvent >= 0 && (!scheduleId || pendings[byEvent].scheduleId === scheduleId)) return byEvent;
+  const bySchedule = scheduleId ? pendings.findIndex((p) => p.scheduleId === scheduleId) : -1;
+  if (bySchedule >= 0) return bySchedule;
+  return byEvent;
+}
+
 interface PendingResume {
   sessionId: string;
   resolve: (match: Match) => void;
@@ -87,6 +109,13 @@ export class Client {
    * first rent got P2P and every later one silently stayed on the WS path —
    * slower, and the path that broke whenever a second socket appeared.
    */
+  /**
+   * @internal Callbacks for a relay `match` that arrives when no rent call is
+   * waiting for it (the caller gave up after the 90s rent timeout). The
+   * session exists on the relay and will bill; a long-lived holder such as
+   * the daemon uses this to register it instead of leaving it unowned.
+   */
+  private _lateMatchHandlers: Array<(match: Match) => void> = [];
   /** @internal */ _p2pSessions: Map<string, WebRTCTransport> = new Map();
   /** @internal Initialization locks, one per session. */
   private _p2pInitializing: Set<string> = new Set();
@@ -166,6 +195,11 @@ export class Client {
   }
 
   /** @internal */
+  onLateMatch(cb: (match: Match) => void): void {
+    this._lateMatchHandlers.push(cb);
+  }
+
+  /** @internal */
   private _dropP2p(sessionId: string, close = true): void {
     const t = this._p2pSessions.get(sessionId);
     if (!t) return;
@@ -186,7 +220,16 @@ export class Client {
   private _pongTimer: ReturnType<typeof setTimeout> | null = null;
   private _lastPongAt = 0;
 
-  private _pendingRents: Map<string, PendingRent> = new Map(); // keyed by `rent:<scheduleId>` or eventId
+  /**
+   * Pending rents, one entry per in-flight `rent()` call, oldest first.
+   *
+   * A Map keyed by `rent:<scheduleId>` lost a caller whenever two rents for
+   * the same schedule ran at once (the idempotent resume makes that a normal
+   * case): the second `set` overwrote the first pending and its promise hung
+   * until the 90s timeout. A list keeps every caller and lets a match/error
+   * resolve exactly one of them.
+   */
+  private _pendingRents: PendingRent[] = [];
   private _pendingResumes: Map<string, PendingResume> = new Map(); // keyed by sessionId
   private _pendingAttaches: Map<number, PendingAttach> = new Map(); // keyed by scheduleId
 
@@ -415,30 +458,38 @@ export class Client {
     // Subscription authorization — without it the backend refuses a private
     // browser of the group with 403 browser_private.
     if (subscriptionId != null) rentMsg.subscription_id = subscriptionId;
-    this._wsSend(rentMsg);
 
-    // Keyed by the schedule that is actually rented: a subscription rent may
-    // have been resolved from an id the caller did not pass, and the relay's
-    // match carries the resolved schedule_id — a mismatch here would leave the
-    // promise waiting on a key nothing ever resolves.
-    const key = `rent:${resolvedScheduleId}`;
-
-    // 1. Wait for match from relay
-    const match = await new Promise<Match>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this._pendingRents.delete(key);
+    // Register the pending BEFORE sending: the relay may answer while
+    // `send` is still unwinding, and a message that finds no pending is lost
+    // (the caller would wait out the whole 90s). Every caller gets its own
+    // entry — two rents on one schedule must not overwrite each other.
+    const pending: PendingRent = {
+      scheduleId: resolvedScheduleId as number,
+      eventId: null,
+      opts,
+      resolve: () => {},
+      reject: () => {},
+      timer: setTimeout(() => {}, 0),
+    };
+    const settled = new Promise<Match>((resolve, reject) => {
+      pending.resolve = resolve;
+      pending.reject = reject;
+      pending.timer = setTimeout(() => {
+        this._removePendingRent(pending);
         reject(new TimeoutError('Rent timed out after 90s'));
       }, 90000);
-
-      this._pendingRents.set(key, {
-        scheduleId: resolvedScheduleId as number,
-        eventId: null,
-        opts,
-        resolve,
-        reject,
-        timer,
-      });
     });
+    this._pendingRents.push(pending);
+    try {
+      this._wsSend(rentMsg);
+    } catch (e) {
+      this._removePendingRent(pending);
+      clearTimeout(pending.timer);
+      throw e;
+    }
+
+    // 1. Wait for match from relay
+    const match = await settled;
 
     // 2. Init P2P from top-level (NOT the WS handler — see _onMatch note),
     //    then wait for the transport (up to the cold-start retry budget).
@@ -597,25 +648,7 @@ export class Client {
     await Promise.allSettled(closePromises);
 
     // Reject pending rents
-    for (const [key, pending] of this._pendingRents) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error('Client closed'));
-    }
-    this._pendingRents.clear();
-
-    // Reject pending resumes
-    for (const [key, pending] of this._pendingResumes) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error('Client closed'));
-    }
-    this._pendingResumes.clear();
-
-    // Reject pending attaches
-    for (const [scheduleId, pending] of this._pendingAttaches) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error('Client closed'));
-    }
-    this._pendingAttaches.clear();
+    this._rejectPending(new Error('Client closed'));
 
     this._stopHeartbeat();
     this._closeWs();
@@ -631,11 +664,34 @@ export class Client {
     this._p2pAttempts.clear();
     this._p2pGaveUp.clear();
     this._activeBrowsers.clear();
-    this._pendingRents.clear();
-    this._pendingResumes.clear();
-    this._pendingAttaches.clear();
+    // Reject what is in flight instead of leaving callers hanging forever:
+    // a rent/resume waiting on this socket will never be answered now. A
+    // caller that wants to retry (the daemon's `_handleRent`) sees
+    // ConnectionLost and starts a fresh client.
+    this._rejectPending(new ConnectionLost('Client disconnected'));
     this._stopHeartbeat();
     this._closeWs();
+  }
+
+  /** Reject every in-flight rent/resume/attach and clear their timers. */
+  private _rejectPending(err: Error): void {
+    for (const pending of this._pendingRents) {
+      clearTimeout(pending.timer);
+      pending.reject(err);
+    }
+    this._pendingRents.length = 0;
+
+    for (const pending of this._pendingResumes.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(err);
+    }
+    this._pendingResumes.clear();
+
+    for (const pending of this._pendingAttaches.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(err);
+    }
+    this._pendingAttaches.clear();
   }
 
   // --- Private methods ---
@@ -1073,18 +1129,24 @@ export class Client {
     }
   }
 
+  /** Remove a pending rent (resolved, rejected, timed out or cancelled). */
+  private _removePendingRent(pending: PendingRent): void {
+    const idx = this._pendingRents.indexOf(pending);
+    if (idx >= 0) this._pendingRents.splice(idx, 1);
+  }
+
   private _onRentPending(msg: Record<string, unknown>): void {
     const eventId = String(msg.event_id ?? '');
-    // Update pending rent with eventId for matching
-    for (const [key, pending] of this._pendingRents) {
-      if (!pending.eventId) {
-        pending.eventId = eventId;
-        // Re-key by eventId for faster lookup on match
-        this._pendingRents.delete(key);
-        this._pendingRents.set(`event:${eventId}`, pending);
-        break;
-      }
-    }
+    const scheduleId = Number(msg.schedule_id ?? 0);
+    // The relay binds the event to a rent: `schedule_id` (when sent) says
+    // WHICH rent, so an out-of-order rent_pending cannot cross two callers'
+    // event ids. Without it the oldest unbound pending takes the event — the
+    // legacy shape.
+    let target = scheduleId
+      ? this._pendingRents.find((p) => p.scheduleId === scheduleId && !p.eventId)
+      : undefined;
+    if (!target) target = this._pendingRents.find((p) => !p.eventId);
+    if (target && eventId) target.eventId = eventId;
   }
 
   private _onMatch(msg: Record<string, unknown>): void {
@@ -1096,17 +1158,10 @@ export class Client {
       try { this._wsSend({ type: 'match_ack', session_id: sessionId }); } catch { /* ignore */ }
     }
 
-    // Try eventId match first
-    let pending = this._pendingRents.get(`event:${eventId}`);
-    if (!pending) {
-      // Fallback to scheduleId match
-      pending = this._pendingRents.get(`rent:${scheduleId}`);
-    }
-
-    if (pending) {
+    const idx = _matchPendingRent(this._pendingRents, eventId, scheduleId);
+    if (idx >= 0) {
+      const [pending] = this._pendingRents.splice(idx, 1);
       clearTimeout(pending.timer);
-      const key = pending.eventId ? `event:${pending.eventId}` : `rent:${pending.scheduleId}`;
-      this._pendingRents.delete(key);
 
       const match: Match = {
         session_id: sessionId,
@@ -1124,6 +1179,25 @@ export class Client {
       // goes out → no cmd DC → input dead. rent() (top-level) calls _initP2P
       // right after match instead, mirroring the legacy front.
       pending.resolve(match);
+      return;
+    }
+
+    // No one is waiting for this match: it arrived after the rent call gave
+    // up on it. Hand it to the late-match listeners (the daemon) so a rental
+    // that is billing on the relay does not end up unowned.
+    if (sessionId && this._lateMatchHandlers.length > 0 && !this._activeBrowsers.has(sessionId)) {
+      const match: Match = {
+        session_id: sessionId,
+        schedule_id: scheduleId,
+        event_id: eventId || null,
+        chat_topic_id: msg.chat_topic_id ? String(msg.chat_topic_id) : null,
+        provider_user_id: msg.provider_user_id != null ? Number(msg.provider_user_id) : null,
+        started_at: Date.now(),
+        browser_info: (msg.browser_info as Record<string, unknown>) ?? {},
+      };
+      for (const h of this._lateMatchHandlers) {
+        try { h(match); } catch { /* listener errors must not break dispatch */ }
+      }
     }
   }
 
@@ -1131,18 +1205,13 @@ export class Client {
     const eventId = String(msg.event_id ?? '');
     const code = String(msg.code ?? '');
     const message = String(msg.message ?? '');
+    const scheduleId = Number(msg.schedule_id ?? 0);
 
-    let pending = this._pendingRents.get(`event:${eventId}`);
-    if (!pending) {
-      // Try to find any pending rent
-      for (const [key, p] of this._pendingRents) {
-        pending = p;
-        this._pendingRents.delete(key);
-        break;
-      }
-    } else {
-      this._pendingRents.delete(`event:${eventId}`);
-    }
+    // Same attribution as `match`: event_id, then schedule, then the oldest
+    // pending (the relay sometimes omits the event id on an early refusal).
+    let idx = _matchPendingRent(this._pendingRents, eventId, scheduleId);
+    if (idx < 0 && this._pendingRents.length > 0) idx = 0;
+    const pending = idx >= 0 ? this._pendingRents.splice(idx, 1)[0] : undefined;
 
     if (pending) {
       clearTimeout(pending.timer);
@@ -1292,33 +1361,15 @@ export class Client {
   }
 
   private _rejectFirstPendingRent(err: Error): void {
-    const eventId = this._pendingRents.keys().next().value;
-    if (eventId != null) {
-      const pending = this._pendingRents.get(eventId)!;
+    const pending = this._pendingRents.shift();
+    if (pending) {
       clearTimeout(pending.timer);
-      this._pendingRents.delete(eventId);
       pending.reject(err);
     }
   }
 
   private _rejectAllPending(err: Error): void {
-    for (const [key, pending] of this._pendingRents) {
-      clearTimeout(pending.timer);
-      pending.reject(err);
-    }
-    this._pendingRents.clear();
-
-    for (const [key, pending] of this._pendingResumes) {
-      clearTimeout(pending.timer);
-      pending.reject(err);
-    }
-    this._pendingResumes.clear();
-
-    for (const [scheduleId, pending] of this._pendingAttaches) {
-      clearTimeout(pending.timer);
-      pending.reject(err);
-    }
-    this._pendingAttaches.clear();
+    this._rejectPending(err);
   }
 
   private _resolveHumanizer(opts?: RentOptions): Humanizer | null {

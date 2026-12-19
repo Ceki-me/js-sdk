@@ -129,7 +129,14 @@ export class BrowserChat {
         reject(new TimeoutError('Chat sendImage timed out'));
       }, 15000);
       this._pendingSends.set(clientMsgId, { resolve, reject, timer });
-      this._browser._sendRaw(msg);
+      try {
+        this._browser._sendRaw(msg);
+      } catch (e) {
+        // Never left this process: drop the pending entry and its timer.
+        clearTimeout(timer);
+        this._pendingSends.delete(clientMsgId);
+        reject(e as Error);
+      }
     });
   }
 

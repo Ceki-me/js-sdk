@@ -20,7 +20,7 @@ import { Client } from './client.js';
 import type { Browser } from './browser.js';
 import { cekiHome } from './state.js';
 import { resolveConfig } from './config.js';
-import { ConnectionLost, SessionNotFound, TimeoutError } from './errors.js';
+import { ConnectionLost, SessionExpired, SessionNotFound, TimeoutError } from './errors.js';
 
 /**
  * Version of the SDK this process loaded, read from the published manifest.
@@ -42,7 +42,7 @@ const SDK_VERSION: string = (() => {
     return 'unknown';
   }
 })();
-import type { Profile } from './types.js';
+import type { ChatMessage, Match, Profile } from './types.js';
 
 const DAEMON_HOST = '127.0.0.1';
 
@@ -207,6 +207,7 @@ type HandlerFn = (params: Record<string, unknown>) => Promise<unknown>;
 
 const _ENDPOINTS: Record<string, string> = {
   '/rent': '_handleRent',
+  '/adopt': '_handleAdopt',
   '/navigate': '_handleNavigate',
   '/click': '_handleClick',
   '/type': '_handleType',
@@ -220,6 +221,7 @@ const _ENDPOINTS: Record<string, string> = {
   '/stop': '_handleStop',
   '/chat/send': '_handleChatSend',
   '/chat/next': '_handleChatNext',
+  '/chat/send-image': '_handleChatSendImage',
   '/chat/history': '_handleChatHistory',
   '/cdp': '_handleCdp',
   '/profile/export': '_handleProfileExport',
@@ -255,6 +257,12 @@ export class DaemonServer {
    * exact reason; this is the mirrored fix.
    */
   private _clients: Map<string, Client> = new Map();
+  /**
+   * Session ids currently being re-attached (resume in flight), so parallel
+   * requests for the same forgotten session wait for one resume instead of
+   * sending several `resume` messages for it.
+   */
+  private _reattaching: Map<string, Promise<Browser>> = new Map();
 
   constructor(host: string = DAEMON_HOST, port?: number) {
     this.host = host;
@@ -380,7 +388,9 @@ export class DaemonServer {
       sendJson(res, 200, { ok: true, result });
     } catch (e) {
       if (e instanceof SessionNotFound) {
-        sendJson(res, 404, { ok: false, error: (e as Error).message });
+        // `code` lets the CLI tell "this daemon has no such session" from
+        // "this daemon build does not know the route" — both are HTTP 404.
+        sendJson(res, 404, { ok: false, error: (e as Error).message, code: 'session_not_found' });
         return;
       }
       sendJson(res, 500, { ok: false, error: (e as Error).message });
@@ -404,35 +414,175 @@ export class DaemonServer {
     if (cached?.isConnected) return cached;
     if (cached) {
       this._clients.delete(apiKey);
-      // A disconnected client with no sessions is a husk (its reconnect, if
-      // any, has nothing to bring back) — tear it down so its timers stop.
-      // One that still holds sessions is mid-reconnect; leave it alone and
-      // let it recover its own sessions while the new rent gets a fresh socket.
-      if (!this._clientInUse(cached)) {
-        try { await cached.disconnect(); } catch { /* ignore */ }
-      }
+      // The old client is done either way: a disconnected client with no
+      // sessions is a husk (its reconnect, if any, has nothing to bring back),
+      // and one that still holds sessions is mid-reconnect — its reconnect
+      // would resume those sessions on a rival socket and take delivery back
+      // from the replacement below. It is disconnected, and its sessions are
+      // re-attached on the fresh client.
+      try { await cached.disconnect(); } catch { /* ignore */ }
     }
     const client = await Client.create(apiKey, connectOptions());
     this._clients.set(apiKey, client);
+    // A rent that times out at 90s can still be matched by the relay later.
+    // That session is live and billing; hand it to the daemon instead of
+    // leaving it unowned.
+    client.onLateMatch((m) => { void this._adoptLateMatch(apiKey, m); });
+    // The key's sessions were on the old socket; the relay will not route to
+    // them until they are resumed on this one. Not awaited: a rent should not
+    // wait behind other sessions' resumes.
+    void this._reattachSessions(apiKey, client);
     return client;
   }
 
   /**
    * Drop a shared client whose socket went half-dead.
    *
-   * Mirrors the python daemon: a rent that timed out or lost its connection
-   * may still have a socket the relay no longer routes through (no close
-   * frame, pongs keep coming), so every later rent through it would hang or
-   * fail again. Its sessions are unreachable too — discarding them here is a
-   * registry cleanup, not a browser stop: the relay/backend side already gave
-   * up on them.
+   * A rent that timed out or lost its connection may leave a socket the relay
+   * no longer routes through (no close frame, pongs keep coming), so the
+   * cached client must not be reused for new rents.
+   *
+   * It does NOT take the sessions with it. All rentals of one API key share
+   * this client, so a single failed rent (a 90s rent timeout, a relay hiccup)
+   * used to wipe every other worker's live rental out of the registry — the
+   * sessions stayed alive and billing on the relay, and every command on them
+   * answered `session not found`. The sessions are left in the registry: they
+   * are re-attached on the replacement client (`_reattachSessions`, which
+   * `_clientFor` runs whenever it opens a new socket for the key).
    */
   private async _dropClient(apiKey: string, client: Client): Promise<void> {
     if (this._clients.get(apiKey) === client) this._clients.delete(apiKey);
-    for (const [sid, entry] of [...this._sessions]) {
-      if (entry.client === client) this._sessions.delete(sid);
-    }
     try { await client.disconnect(); } catch { /* ignore */ }
+  }
+
+  /**
+   * Re-register every session this daemon holds onto *client*.
+   *
+   * Called after a fresh shared client is opened for the key: the old
+   * connection is gone, so the relay no longer associates those sessions with
+   * us. Each is resumed over the new socket (the same reclamation a reconnect
+   * does for the sessions it still tracks) and moved to the new client's
+   * registry.
+   *
+   * Best effort per session: a rental the relay has already reaped is dropped
+   * from the registry, one that is merely slow to answer stays where it was
+   * and will be retried by `/adopt` on the next command for it.
+   */
+  private async _reattachSessions(apiKey: string, newClient: Client): Promise<void> {
+    const orphans = [...this._sessions].filter(
+      ([, entry]) => entry.client !== newClient && (entry.client as Client)._apiKey === apiKey,
+    );
+    if (orphans.length === 0) return;
+    process.stderr.write(`daemon: re-attaching ${orphans.length} session(s) to a fresh client\n`);
+    await Promise.allSettled(orphans.map(async ([sid]) => {
+      // If a command already re-attached this session on the new client while
+      // we were waiting, leave it alone.
+      if (this._sessions.get(sid)?.client === newClient) return;
+      try {
+        const browser = await this._resumeOnce(sid, apiKey);
+        this._sessions.set(sid, { client: newClient, browser });
+        process.stderr.write(`daemon: re-attached session ${sid}\n`);
+      } catch (e) {
+        if (e instanceof SessionNotFound || e instanceof SessionExpired) {
+          this._sessions.delete(sid);
+          return;
+        }
+        process.stderr.write(`daemon: could not re-attach session ${sid}: ${(e as Error).message}\n`);
+      }
+    }));
+  }
+
+  /**
+   * Resume *sessionId* on the key's current client, at most one resume in
+   * flight per session. Parallel callers (a command racing reconnection, two
+   * workers on the same forgotten session) all await the same resume and all
+   * see its outcome.
+   */
+  private async _resumeOnce(sessionId: string, apiKey: string): Promise<Browser> {
+    const inflight = this._reattaching.get(sessionId);
+    if (inflight) return inflight;
+    const existing = this._sessions.get(sessionId);
+    const cached = this._clients.get(apiKey);
+    if (existing && cached && existing.client === cached && cached.isConnected) {
+      return existing.browser; // already on the key's live client
+    }
+    const attempt = (async () => {
+      const client = await this._clientFor(apiKey);
+      const browser = await client.resume(sessionId, { human: null });
+      this._sessions.set(sessionId, { client, browser });
+      this._watchSessionEnd(sessionId, { client, browser });
+      return browser;
+    })();
+    this._reattaching.set(sessionId, attempt);
+    try {
+      return await attempt;
+    } finally {
+      if (this._reattaching.get(sessionId) === attempt) this._reattaching.delete(sessionId);
+    }
+  }
+
+  /**
+   * The registry entry for a session, healed onto the key's current client.
+   *
+   * An entry may still point at a client the daemon has since replaced (a
+   * failed rent drops the shared client and re-attaches its sessions in the
+   * background). Commands must not go out over that dead socket: the session
+   * is resumed on the live client first.
+   */
+  private async _sessionFor(sessionId: string): Promise<{ client: Client; browser: Browser }> {
+    const entry = this._sessions.get(sessionId);
+    if (!entry) throw new SessionNotFound();
+    const apiKey = (entry.client as Client | undefined)?._apiKey;
+    if (!apiKey) return entry; // stub entry without a client identity
+    const current = this._clients.get(apiKey);
+    const healthy = entry.client === current && current?.isConnected === true;
+    if (healthy) return entry;
+    // Entries whose browser is a stub (tests, mostly) have no resume to run.
+    if (typeof (entry.browser as Browser | undefined)?.waitUntilEnded !== 'function') return entry;
+    await this._resumeOnce(sessionId, apiKey);
+    return this._sessions.get(sessionId) ?? entry;
+  }
+
+  /**
+   * Take a session the daemon does not hold back under its wing.
+   *
+   * The rental already exists on the relay (it was rented one-shot while the
+   * daemon was not running, or its registry entry was lost); `resume` on the
+   * daemon's shared socket makes it commandable again and puts it back into
+   * `_sessions`, so the caller's next request succeeds. This is what lets
+   * `navigate`/`snapshot`/`stop` on a "forgotten" session self-heal instead of
+   * answering `session not found` forever.
+   */
+  private async _handleAdopt(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const sessionId = params.session_id as string;
+    if (!sessionId) throw new Error('session_id required');
+    if (this._sessions.has(sessionId)) {
+      const entry = await this._sessionFor(sessionId);
+      return { session_id: sessionId, adopted: false, schedule_id: entry.browser.scheduleId };
+    }
+    const apiKey = params.api_key as string;
+    if (!apiKey) throw new Error('api_key required');
+    const browser = await this._resumeOnce(sessionId, apiKey);
+    return { session_id: sessionId, adopted: true, schedule_id: browser.scheduleId };
+  }
+
+  /**
+   * Drop a session from the registry when the rental has ended on the relay.
+   *
+   * Sessions that die by themselves (provider gone, reaped, `session.end` from
+   * elsewhere) used to stay in `_sessions` forever: `/health` reported a
+   * non-zero `sessions` count with no live rentals behind it, and the entry
+   * was only cleaned up if the daemon happened to notice the end. This runs
+   * the same cleanup for every handler's browser.
+   */
+  private _watchSessionEnd(sessionId: string, entry: { client: Client; browser: Browser }): void {
+    if (typeof entry.browser.waitUntilEnded !== 'function') return;
+    void entry.browser.waitUntilEnded().then(async () => {
+      const current = this._sessions.get(sessionId);
+      if (current !== entry) return; // replaced or already removed
+      this._sessions.delete(sessionId);
+      await this._maybeReleaseClient(entry.client);
+    }).catch(() => { /* never break the caller */ });
   }
 
   /** Drop the shared client once it has no live rentals left to serve. */
@@ -479,9 +629,12 @@ export class DaemonServer {
         throw e;
       }
       // ConnectionLost on a cached client means its socket was gone before the
-      // send; TimeoutError means the relay stopped routing rent/match through
-      // it. Either way the client is not healthy — recreate and retry ONCE on a
-      // fresh connection, like the python daemon does.
+      // send; TimeoutError means the relay has not answered match in 90s.
+      // Either way this rent will not use the client again — recreate it and
+      // retry ONCE on a fresh connection, like the python daemon does. The
+      // client's OTHER sessions are not discarded: `_clientFor` re-attaches
+      // them on the replacement socket, so a rent timeout on one worker does
+      // not knock every other worker's live rental out of the registry.
       await this._dropClient(apiKey, client);
       client = await this._clientFor(apiKey);
       try {
@@ -491,7 +644,9 @@ export class DaemonServer {
         throw e2;
       }
     }
-    this._sessions.set(browser.sessionId, { client, browser });
+    const entry = { client, browser };
+    this._sessions.set(browser.sessionId, entry);
+    this._watchSessionEnd(browser.sessionId, entry);
     return {
       session_id: browser.sessionId,
       chat_topic_id: browser.chatTopicId,
@@ -499,6 +654,23 @@ export class DaemonServer {
       slot: slot ?? null,
       vault_session_id: browser._vaultSessionId,
     };
+  }
+
+  /**
+   * Register a session the relay matched after the daemon's rent call had
+   * already timed out. No caller is waiting for it; the CLI that asked will
+   * one-shot-resume the same id and then talk to the daemon about it, so the
+   * daemon must already have it registered.
+   */
+  private async _adoptLateMatch(apiKey: string, match: Match): Promise<void> {
+    const sid = String(match.session_id);
+    if (!sid || this._sessions.has(sid)) return;
+    try {
+      await this._resumeOnce(sid, apiKey);
+      process.stderr.write(`daemon: registered late-matched session ${sid}\n`);
+    } catch (e) {
+      process.stderr.write(`daemon: could not register late-matched session ${sid}: ${(e as Error).message}\n`);
+    }
   }
 
   /** True if any live session in the registry is served by this client. */
@@ -513,8 +685,7 @@ export class DaemonServer {
     const sessionId = params.session_id as string;
     const url = params.url as string;
     const human = params.human as boolean ?? true;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     return await entry.browser.navigate(url, 30000, {
       human: human ? undefined : false,
       content: params.content !== false,
@@ -527,8 +698,7 @@ export class DaemonServer {
     const x = params.x as number;
     const y = params.y as number;
     const human = params.human as boolean ?? true;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     await entry.browser.click(x, y, human ? undefined : { human: false });
     return { pointer: [x, y] };
   }
@@ -538,8 +708,7 @@ export class DaemonServer {
     const text = params.text as string;
     const selector = params.selector as string | undefined;
     const human = params.human as boolean ?? true;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     await entry.browser.type(text, human ? (selector ? { selector } : undefined) : { human: false });
   }
 
@@ -549,15 +718,13 @@ export class DaemonServer {
     const y = params.y as number;
     const dy = params.dy as number;
     const human = params.human as boolean ?? true;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     await entry.browser.scroll({ x, y, deltaY: dy, human: human ? undefined : false });
   }
 
   private async _handleSwitchTab(params: Record<string, unknown>): Promise<void> {
     const sessionId = params.session_id as string;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     await entry.browser.switchTab();
   }
 
@@ -575,8 +742,7 @@ export class DaemonServer {
     const sessionId = params.session_id as string;
     const vaultId = Number(params.vault_id);
     if (!Number.isFinite(vaultId)) throw new Error('vault_id is required');
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     await entry.browser.vault.restore(vaultId);
     return { ok: true, session_id: sessionId, vault_session_id: vaultId };
   }
@@ -584,8 +750,7 @@ export class DaemonServer {
   /** Snapshot the session's browser into a vault session, reusing its client. */
   private async _handleVaultSave(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const sessionId = params.session_id as string;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     const id = await entry.browser.vault.save({
       label: (params.label as string | null) ?? null,
       includeSessionStorage: params.include_session_storage !== false,
@@ -603,8 +768,7 @@ export class DaemonServer {
    */
   private async _handleWait(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const sessionId = params.session_id as string;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     const reason = await entry.browser.waitUntilEnded();
     this._sessions.delete(sessionId);
     await this._maybeReleaseClient(entry.client);
@@ -615,8 +779,7 @@ export class DaemonServer {
     const sessionId = params.session_id as string;
     const maskingMode = params.masking_mode as boolean | undefined;
     const fingerprint = params.fingerprint as boolean | undefined;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     await entry.browser.configure({ maskingMode, fingerprint });
   }
 
@@ -624,8 +787,7 @@ export class DaemonServer {
     const sessionId = params.session_id as string;
     const full = params.full as boolean ?? false;
     const format = (params.format as 'png' | 'jpeg') ?? 'png';
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     let data: Buffer;
     if (format === 'jpeg') {
       const result = await entry.browser.screenshot({ format: 'base64', fullPage: full, _cdpFormat: 'jpeg' });
@@ -638,8 +800,7 @@ export class DaemonServer {
 
   private async _handleSnapshot(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const sessionId = params.session_id as string;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     const snap = await entry.browser.snapshot();
     const chatList = snap.chat.map((m) => ({
       from: m.sender_id,
@@ -651,8 +812,7 @@ export class DaemonServer {
 
   private async _handlePage(params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const sessionId = params.session_id as string;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     return await entry.browser.page({
       url: (params.url as string | undefined) ?? undefined,
       viewportOnly: Boolean(params.viewport_only),
@@ -663,15 +823,13 @@ export class DaemonServer {
     const sessionId = params.session_id as string;
     const node = params.node as string;
     if (!node) throw new Error('node required');
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     return await entry.browser.act(node, params.value as string | undefined);
   }
 
   private async _handleStop(params: Record<string, unknown>): Promise<void> {
     const sessionId = params.session_id as string;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     await entry.browser.close();
     this._sessions.delete(sessionId);
     await this._maybeReleaseClient(entry.client);
@@ -680,32 +838,62 @@ export class DaemonServer {
   private async _handleChatSend(params: Record<string, unknown>): Promise<{ message_id: string }> {
     const sessionId = params.session_id as string;
     const text = params.text as string;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     const result = await entry.browser.chat.send(text);
+    return { message_id: result.messageId };
+  }
+
+  private async _handleChatSendImage(params: Record<string, unknown>): Promise<{ message_id: string }> {
+    const sessionId = params.session_id as string;
+    const filePath = params.file_path as string;
+    const text = params.text as string | undefined;
+    if (!filePath) throw new Error('file_path required');
+    const entry = await this._sessionFor(sessionId);
+    if (text) await entry.browser.chat.send(text);
+    const result = await entry.browser.chat.sendImage(filePath);
     return { message_id: result.messageId };
   }
 
   private async _handleChatNext(params: Record<string, unknown>): Promise<Record<string, unknown> | null> {
     const sessionId = params.session_id as string;
-    const timeout = params.timeout as number ?? 60;
+    const timeout = typeof params.timeout === 'number' && params.timeout > 0 ? params.timeout : 60;
     const since = params.since as string | undefined;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
+
     const msgs = await entry.browser.chat.history({ since });
     if (msgs.length > 0) {
       const m = msgs[0];
       return { from: m.sender_id, text: m.text, ts: m.created_at };
     }
-    return null;
+
+    // Nothing unread: wait for a message up to `timeout` seconds, like the
+    // one-shot path. Answering `null` immediately made `ceki chat <sid> next`
+    // a busy loop instead of a wait.
+    const msg = await new Promise<ChatMessage | null>((resolve) => {
+      let done = false;
+      const handler = (m: ChatMessage): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        entry.browser.chat.offMessage(handler);
+        resolve(m);
+      };
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        entry.browser.chat.offMessage(handler);
+        resolve(null);
+      }, timeout * 1000);
+      entry.browser.chat.onMessage(handler);
+    });
+    return msg ? { from: msg.sender_id, text: msg.text, ts: msg.created_at } : null;
   }
 
   private async _handleChatHistory(params: Record<string, unknown>): Promise<Record<string, unknown>[]> {
     const sessionId = params.session_id as string;
     const limit = params.limit as number ?? 50;
     const since = params.since as string | undefined;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     const msgs = await entry.browser.chat.history({ since, limit });
     return msgs.map((m) => ({ from: m.sender_id, text: m.text, ts: m.created_at }));
   }
@@ -714,8 +902,7 @@ export class DaemonServer {
     const sessionId = params.session_id as string;
     const method = params.method as string;
     const cdpParams = params.params as Record<string, unknown> ?? {};
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     return await entry.browser.send({ method, params: cdpParams });
   }
 
@@ -723,8 +910,7 @@ export class DaemonServer {
     const sessionId = params.session_id as string;
     const noSessionStorage = params.no_session_storage as boolean ?? false;
     const domains = params.domains as string | undefined;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     return await entry.browser.profile.export({
       domains: domains?.split(',').map(d => d.trim()),
       includeSessionStorage: !noSessionStorage,
@@ -734,8 +920,7 @@ export class DaemonServer {
   private async _handleProfileImport(params: Record<string, unknown>): Promise<void> {
     const sessionId = params.session_id as string;
     const profile = params.profile as Profile;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     // profile.ts import() validates schema_version (1|2) and throws a clear
     // error otherwise; pass the raw record through so the browser-side
     // validation (not a TS cast) is the source of truth.
@@ -748,8 +933,7 @@ export class DaemonServer {
     const filePath = params.file_path as string;
     const filename = params.filename as string | undefined;
     const mimeType = params.mime_type as string | undefined;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     return await entry.browser.upload(selector, filePath, filename, mimeType);
   }
 
@@ -758,8 +942,7 @@ export class DaemonServer {
     const acceptance = params.acceptance as number ?? 60;
     const completion = params.completion as number ?? 120;
     const manual = params.manual as boolean ?? false;
-    const entry = this._sessions.get(sessionId);
-    if (!entry) throw new SessionNotFound();
+    const entry = await this._sessionFor(sessionId);
     const result = await entry.browser.requestCaptcha({
       acceptanceTimeout: acceptance,
       completionTimeout: completion,
