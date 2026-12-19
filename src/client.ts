@@ -87,6 +87,13 @@ export class Client {
    * first rent got P2P and every later one silently stayed on the WS path —
    * slower, and the path that broke whenever a second socket appeared.
    */
+  /**
+   * @internal Callbacks for a relay `match` that arrives when no rent call is
+   * waiting for it (the caller gave up after the 90s rent timeout). The
+   * session exists on the relay and will bill; a long-lived holder such as
+   * the daemon uses this to register it instead of leaving it unowned.
+   */
+  private _lateMatchHandlers: Array<(match: Match) => void> = [];
   /** @internal */ _p2pSessions: Map<string, WebRTCTransport> = new Map();
   /** @internal Initialization locks, one per session. */
   private _p2pInitializing: Set<string> = new Set();
@@ -163,6 +170,11 @@ export class Client {
     this._p2pLast.delete(sessionId);
     console.warn(`p2p: retry ${attempts}/${P2P_MAX_RETRIES_PER_SESSION} for session ${sessionId} (${reason})`);
     this._initP2P(sessionId).catch(() => {});
+  }
+
+  /** @internal */
+  onLateMatch(cb: (match: Match) => void): void {
+    this._lateMatchHandlers.push(cb);
   }
 
   /** @internal */
@@ -1124,6 +1136,25 @@ export class Client {
       // goes out → no cmd DC → input dead. rent() (top-level) calls _initP2P
       // right after match instead, mirroring the legacy front.
       pending.resolve(match);
+      return;
+    }
+
+    // No one is waiting for this match: it arrived after the rent call gave
+    // up on it. Hand it to the late-match listeners (the daemon) so a rental
+    // that is billing on the relay does not end up unowned.
+    if (sessionId && this._lateMatchHandlers.length > 0 && !this._activeBrowsers.has(sessionId)) {
+      const match: Match = {
+        session_id: sessionId,
+        schedule_id: scheduleId,
+        event_id: eventId || null,
+        chat_topic_id: msg.chat_topic_id ? String(msg.chat_topic_id) : null,
+        provider_user_id: msg.provider_user_id != null ? Number(msg.provider_user_id) : null,
+        started_at: Date.now(),
+        browser_info: (msg.browser_info as Record<string, unknown>) ?? {},
+      };
+      for (const h of this._lateMatchHandlers) {
+        try { h(match); } catch { /* listener errors must not break dispatch */ }
+      }
     }
   }
 
