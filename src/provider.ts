@@ -12,6 +12,10 @@
  * running container plus everything needed to recreate it after an image
  * update — absolute path to the env file, extra `--env` overrides, proxy,
  * daemon flags.
+ *
+ * The provider runs in daemon mode (`CEKI_DAEMON=1`) by default. Pass
+ * `--app` to run the classic single-browser app launcher (`CEKI_DAEMON=0`);
+ * `--daemon` is still accepted as a no-op for backwards compatibility.
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -30,7 +34,7 @@ Usage:
   ceki provider run --token T [--name N] [--image REF] [--source auto|hub|ghcr|build]
                     [--build-dir DIR] [--env-file PATH] [--env K=V]...
                     [--proxy URL] [--proxy-bypass EXTRA]
-                    [--daemon] [--max-sessions N] [--daemon-port N]
+                    [--app] [--max-sessions N] [--daemon-port N]
                     [--cdp-start N] [--display-start N] [--persist] [--storage-key K]
                     [--viewport WxH] [--relay-url URL] [--api-url URL] [--verbose]
   ceki provider ls [--json]
@@ -102,6 +106,7 @@ export interface ProviderRunOptions {
   env?: Record<string, string>;
   proxy?: string;
   proxyBypass?: string;
+  /** Daemon mode (default true). `--app` sets this to false. */
   daemon?: boolean;
   maxSessions?: number;
   daemonPort?: number;
@@ -256,8 +261,12 @@ export async function buildImage(
 /** Build the `docker run -d` argv for a registry entry. */
 export function buildRunArgs(spec: ProviderSpec): string[] {
   const args: string[] = ['run', '-d', '--name', spec.container, '--restart', 'unless-stopped'];
-  if (spec.daemon) {
-    args.push('-e', 'CEKI_DAEMON=1');
+  // Daemon mode is the default; app mode is the opt-out. Always write the
+  // flag explicitly: -e beats --env-file, so an env file carrying
+  // CEKI_DAEMON=1 cannot override a deliberate --app run.
+  const daemonMode = spec.daemon !== false;
+  args.push('-e', daemonMode ? 'CEKI_DAEMON=1' : 'CEKI_DAEMON=0');
+  if (daemonMode) {
     if (spec.maxSessions != null) args.push('-e', `CEKI_DAEMON_MAX_SESSIONS=${spec.maxSessions}`);
     if (spec.daemonPort != null) args.push('-e', `CEKI_DAEMON_PORT=${spec.daemonPort}`);
     if (spec.cdpStart != null) args.push('-e', `CEKI_DAEMON_CDP_START=${spec.cdpStart}`);
@@ -359,7 +368,7 @@ export async function runProvider(
     env: opts.env ?? {},
     proxy: opts.proxy,
     proxyBypass: opts.proxyBypass,
-    daemon: Boolean(opts.daemon),
+    daemon: opts.daemon !== false,
     maxSessions: opts.maxSessions,
     daemonPort: opts.daemonPort,
     cdpStart: opts.cdpStart,

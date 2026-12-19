@@ -1484,7 +1484,7 @@ Commands:
   daemon status          Check if daemon is running
 
   provider run --token T [--name N] [--source auto|hub|ghcr|build] [--env-file PATH]
-               [--env K=V]... [--proxy URL] [--daemon] [--max-sessions N]
+               [--env K=V]... [--proxy URL] [--app] [--max-sessions N]
                [--cdp-start N] [--display-start N] ...  (docker image iwedmak/provider, GHCR fallback)
   provider ls [--json] | logs <name> | down <name|--all> | rm <name>
   autoupdater install|uninstall|status|run|logs   Background SDK + image updater (systemd)

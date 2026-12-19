@@ -442,9 +442,15 @@ fallback; `--source build` for a local docker-browser checkout) and runs it
 env-file path, extra env, proxy and daemon flags — everything needed to
 recreate it on update).
 
+The provider runs in **daemon mode** (`CEKI_DAEMON=1`) by default: one
+long-lived provider connection and a dedicated browser per incoming rent.
+Pass `--app` to run the classic single-browser app launcher instead
+(`CEKI_DAEMON=0`). The concurrent-rental cap comes from the schedule's
+`max_sessions` setting; `--max-sessions N` overrides it.
+
 | Command | Description |
 |---|---|
-| `provider run --token T [--name N] [--source auto\|hub\|ghcr\|build] [--build-dir DIR] [--env-file PATH] [--env K=V]… [--proxy URL] [--proxy-bypass EXTRA] [--daemon] [--max-sessions N] [--daemon-port N] [--cdp-start N] [--display-start N] [--persist] [--storage-key K] [--viewport WxH] [--relay-url URL] [--api-url URL] [--verbose]` | Pull, start detached, record in the registry |
+| `provider run --token T [--name N] [--source auto\|hub\|ghcr\|build] [--build-dir DIR] [--env-file PATH] [--env K=V]… [--proxy URL] [--proxy-bypass EXTRA] [--app] [--max-sessions N] [--daemon-port N] [--cdp-start N] [--display-start N] [--persist] [--storage-key K] [--viewport WxH] [--relay-url URL] [--api-url URL] [--verbose]` | Pull, start detached, record in the registry (`--app` for single-browser app mode) |
 | `provider ls [--json]` | List registered instances and whether their container is running |
 | `provider logs NAME [--tail N]` | Container logs |
 | `provider down NAME` / `provider down --all` | Stop and unregister |
