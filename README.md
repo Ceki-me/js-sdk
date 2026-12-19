@@ -456,6 +456,15 @@ Pass `--app` to run the classic single-browser app launcher instead
 | `provider down NAME` / `provider down --all` | Stop and unregister |
 | `provider rm NAME` | Same as `down` |
 
+> **Always quote the token.** A provider token looks like `2712|6eEsy…` — the
+> `|` is part of the token. In a shell an unquoted `|` is a pipe, so
+> `--token 2712|6eEsy…` gets split into two commands and the second half fails
+> with `command not found`. Use single quotes:
+>
+> ```bash
+> ceki provider run --token '2712|6eEsy…'
+> ```
+
 `--env-file` is stored by absolute path and re-used on every recreate, so the
 env values are not lost when the autoupdater rolls a container to a new image.
 `--relay-url` / `--api-url` are dev-only explicit overrides (not forwarded by
