@@ -173,16 +173,19 @@ async function cmdProviderLs(argv: string[]): Promise<number> {
 
 async function cmdProviderDown(argv: string[]): Promise<number> {
   const p = parseArgs(argv);
-  const name = p.positional[0];
-  if (!name) {
-    err('Usage: ceki provider down <name|--all>', 'args');
-    return 1;
-  }
-  if (name === '--all' || flagBool(p, 'all')) {
+  // `--all` is parsed into flags, not positional — checking the flag first is
+  // what makes `ceki provider down --all` work at all (it used to fall into
+  // the usage branch because `positional[0]` is undefined).
+  if (flagBool(p, 'all') || p.positional[0] === '--all') {
     const list = loadRegistry();
     for (const s of list) await downProvider(s.name);
     out({ ok: true, stopped: list.map((s) => s.name) });
     return 0;
+  }
+  const name = p.positional[0];
+  if (!name) {
+    err('Usage: ceki provider down <name|--all>', 'args');
+    return 1;
   }
   const res = await downProvider(name);
   out(res);

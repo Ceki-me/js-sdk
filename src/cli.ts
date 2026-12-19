@@ -97,34 +97,24 @@ async function _daemonRequest(path: string, params: Record<string, unknown> = {}
 }
 
 /**
- * Warn on stderr and fall through to the one-shot path.
- *
- * A daemon that is merely *running* is not a daemon that knows this route: an
- * older build answers `/vault/apply` with 404, and `isRunning()` only checks
- * liveness. Treating that as fatal would take `vault apply`, `vault save` and
- * `wait` out of service until the daemon is restarted, so every daemon-side
- * problem degrades to the one-shot path instead — the same rental is resumed
- * there (no new rent is created), which is exactly what these commands did
- * before the routes existed.
- */
-function _daemonFallback(path: string, e: unknown): void {
-  const msg = (e as Error)?.message ?? String(e);
-  process.stderr.write(`daemon ${path} unavailable (${msg}), falling back to one-shot\n`);
-}
-
-/**
  * A daemon-side failure on a command.
  *
  * A session the relay no longer knows (SessionNotFound) is a terminal answer:
- * exit 3 / `session_not_found`, the same as the one-shot path. Everything
- * else — the daemon had a transient problem, or could not re-attach the
- * session — degrades to the one-shot path (returns, so the command continues
- * below the daemon block) instead of exiting 6 and leaving a live rental
- * uncommanded until a human restarts the daemon.
+ * exit 3 / `session_not_found`, the same as the one-shot path.
+ *
+ * A daemon that is alive is holding the relay socket for this API key. The
+ * relay addresses a renter by id and the newest socket takes over delivery,
+ * so having the CLI open its own connection while the daemon serves rentals
+ * steals every (re)connect's responses from the sessions the daemon holds.
+ * That is why a daemon-side failure on a live daemon is reported as such
+ * (exit 6) instead of falling back to one-shot: the fix for the rental is in
+ * the daemon (retry, `ceki daemon restart` when it is stuck), not a second
+ * socket. One-shot stays the path when no daemon is running at all.
  */
 function _daemonCommandFailed(path: string, e: unknown): void {
   if (e instanceof SessionNotFound) throw e;
-  _daemonFallback(path, e);
+  err(`${path}: daemon error: ${(e as Error)?.message ?? String(e)}`, 'daemon');
+  process.exit(6);
 }
 
 /**
@@ -231,12 +221,14 @@ async function cmdRent(args: string[]): Promise<void> {
       });
       return;
     } catch (e) {
-      // Daemon error — transparent fallback to one-shot. A daemon that is
-      // alive but failed the rent (a 90s rent timeout, a busy relay) must not
-      // leave the session it may still have created unknown to the daemon:
-      // the CLI one-shots it instead and the first follow-up command heals it
-      // via /adopt (see daemon-ipc.ts).
-      process.stderr.write(`daemon error (${(e as Error).message}), falling back to one-shot\n`);
+      // A live daemon holds the key's relay socket. Renting one-shot would
+      // open a second socket under the same token, and the relay routes to
+      // the newest socket — the daemon's rentals would stop receiving their
+      // responses. So a daemon-side failure is reported, not worked around
+      // with a one-shot rent; a rent the daemon timed out at 90s is adopted
+      // when it matches late (see daemon.ts `_adoptLateMatch`).
+      err(`rent: daemon error: ${(e as Error).message}`, 'daemon');
+      process.exit(6);
     }
   }
 
@@ -284,14 +276,13 @@ async function cmdSearch(args: string[]): Promise<void> {
     }
   }
 
+  // Plain HTTPS: no relay socket. Connecting here would be a second WS under
+  // the agent token and the relay routes to the newest socket — it would take
+  // delivery from a running daemon's rentals.
   const apiKey = getApiKey();
-  const client = await connect(apiKey, connectOptions());
-  try {
-    const results = await client.search(filters, limit);
-    out(results);
-  } finally {
-    await closeClient(client);
-  }
+  const client = new Client(apiKey, connectOptions());
+  const results = await client.search(filters, limit);
+  out(results);
 }
 
 async function cmdSessions(args: string[]): Promise<void> {
@@ -304,44 +295,36 @@ async function cmdSessions(args: string[]): Promise<void> {
     else if (args[i] === '--limit' && args[i + 1]) limit = Number(args[++i]);
   }
   const apiKey = getApiKey();
-  const client = await connect(apiKey, connectOptions());
-  try {
-    const results = await client.listSessions({ active: !showAll, limit });
-    if (jsonOutput) {
-      out(results);
-    } else {
-      if (!results.length) {
-        process.stdout.write('No sessions found.\n');
-        return;
-      }
-      const header = 'SID'.padEnd(8) + 'SCHEDULE'.padEnd(10) + 'STARTED'.padEnd(22) + 'DURATION'.padEnd(10) + 'EARNED'.padEnd(9) + 'STATUS'.padEnd(10) + 'RENTER'.padEnd(16) + 'PROVIDER';
-      process.stdout.write(header + '\n');
-      for (const s of results) {
-        const started = s.started_at ?? '—';
-        const mins = Math.floor(s.duration / 60);
-        const secs = s.duration % 60;
-        const dur = `${mins}:${String(secs).padStart(2, '0')}`;
-        const earned = `$${s.earned.toFixed(2)}`;
-        const renter = (s.renter as Record<string, string>)?.name ?? '—';
-        const provider = (s.provider as Record<string, string>)?.name ?? '—';
-        const line = String(s.id).padEnd(8) + String(s.schedule_id).padEnd(10) + started.padEnd(22) + dur.padEnd(10) + earned.padEnd(9) + s.status.padEnd(10) + renter.padEnd(16) + provider;
-        process.stdout.write(line + '\n');
-      }
+  const client = new Client(apiKey, connectOptions()); // HTTPS only, no relay WS
+  const results = await client.listSessions({ active: !showAll, limit });
+  if (jsonOutput) {
+    out(results);
+  } else {
+    if (!results.length) {
+      process.stdout.write('No sessions found.\n');
+      return;
     }
-  } finally {
-    await closeClient(client);
+    const header = 'SID'.padEnd(8) + 'SCHEDULE'.padEnd(10) + 'STARTED'.padEnd(22) + 'DURATION'.padEnd(10) + 'EARNED'.padEnd(9) + 'STATUS'.padEnd(10) + 'RENTER'.padEnd(16) + 'PROVIDER';
+    process.stdout.write(header + '\n');
+    for (const s of results) {
+      const started = s.started_at ?? '—';
+      const mins = Math.floor(s.duration / 60);
+      const secs = s.duration % 60;
+      const dur = `${mins}:${String(secs).padStart(2, '0')}`;
+      const earned = `$${s.earned.toFixed(2)}`;
+      const renter = (s.renter as Record<string, string>)?.name ?? '—';
+      const provider = (s.provider as Record<string, string>)?.name ?? '—';
+      const line = String(s.id).padEnd(8) + String(s.schedule_id).padEnd(10) + started.padEnd(22) + dur.padEnd(10) + earned.padEnd(9) + s.status.padEnd(10) + renter.padEnd(16) + provider;
+      process.stdout.write(line + '\n');
+    }
   }
 }
 
 async function cmdMyBrowsers(): Promise<void> {
   const apiKey = getApiKey();
-  const client = await connect(apiKey, connectOptions());
-  try {
-    const results = await client.myBrowsers();
-    out(results);
-  } finally {
-    await closeClient(client);
-  }
+  const client = new Client(apiKey, connectOptions()); // HTTPS only, no relay WS
+  const results = await client.myBrowsers();
+  out(results);
 }
 
 async function cmdSnapshot(sid: string, args: string[]): Promise<void> {
@@ -603,21 +586,33 @@ async function cmdScroll(sid: string, args: string[]): Promise<void> {
 }
 
 async function cmdChat(sid: string, action: string, args: string[]): Promise<void> {
-  // send-image is not available via daemon — keep one-shot only
   if (action === 'send-image') {
+    let imagePath: string | null = null;
+    let text: string | undefined;
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '--image' && args[i + 1]) imagePath = args[++i];
+      if (args[i] === '--text' && args[i + 1]) text = args[++i];
+    }
+    if (!imagePath) {
+      err('--image is required', 'args');
+      process.exit(1);
+    }
+    // Through the daemon when it is running: a one-shot socket here would be
+    // a second connection under the agent token (relay routes to the newest).
+    if (await isRunning()) {
+      try {
+        const params: Record<string, unknown> = { session_id: sid, file_path: imagePath };
+        if (text) params.text = text;
+        const result = await _daemonRequest('/chat/send-image', params) as Record<string, unknown>;
+        out({ ok: true, message_id: result.message_id });
+        return;
+      } catch (e) {
+        _daemonCommandFailed('/chat/send-image', e);
+      }
+    }
     const apiKey = getApiKey();
     const [client, browser] = await resumeBrowser(apiKey, sid);
     try {
-      let imagePath: string | null = null;
-      let text: string | undefined;
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === '--image' && args[i + 1]) imagePath = args[++i];
-        if (args[i] === '--text' && args[i + 1]) text = args[++i];
-      }
-      if (!imagePath) {
-        err('--image is required', 'args');
-        process.exit(1);
-      }
       if (text) {
         await browser.chat.send(text);
       }
@@ -669,6 +664,9 @@ async function cmdChat(sid: string, action: string, args: string[]): Promise<voi
         const result = await _daemonRequest('/chat/next', params);
         if (result !== null) {
           const r = result as Record<string, unknown>;
+          // Remember what was delivered so the next `chat next` does not
+          // return the same message again (the one-shot path does this too).
+          if (typeof r.ts === 'string' && r.ts) updateLastSeenTs(sid, r.ts);
           out({ from: r.from, text: r.text, ts: r.ts });
         } else {
           out(null);
@@ -767,6 +765,7 @@ async function cmdStop(sid: string): Promise<void> {
   if (await isRunning()) {
     try {
       await _daemonRequest('/stop', { session_id: sid });
+      deleteSession(sid);
       out({ ok: true });
       return;
     } catch (e) {
@@ -1313,8 +1312,30 @@ async function cmdVault(args: string[]): Promise<void> {
           break;
         }
         if (schedRaw) {
+          // Same rule as above: while a daemon is running, a rent must go
+          // through its socket — one-shot here would be a second connection
+          // under the agent token and the relay would route to it.
+          const sched = Number.parseInt(schedRaw, 10);
+          if (await isRunning()) {
+            try {
+              const result = await _daemonRequest('/rent', {
+                api_key: getApiKey(), schedule: sched, mode: 'incognito', vault: id,
+              }) as Record<string, unknown>;
+              saveSession(result.session_id as string, {
+                session_id: result.session_id as string,
+                chat_topic_id: result.chat_topic_id as string | null,
+                schedule_id: result.schedule_id as number,
+                last_seen_ts: null,
+              });
+              out({ ok: true, vault_session_id: id, session_id: result.session_id });
+              break;
+            } catch (e) {
+              err(`vault apply: daemon error: ${(e as Error).message}`, 'daemon');
+              process.exit(6);
+            }
+          }
           const liveClient = await ensureLiveClient();
-          const browser = await liveClient.rent(Number.parseInt(schedRaw, 10), { human: null, vault: id });
+          const browser = await liveClient.rent(sched, { human: null, vault: id });
           out({ ok: true, vault_session_id: id, session_id: browser.sessionId });
           await closeClient(liveClient);
           break;

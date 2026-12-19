@@ -82,7 +82,6 @@ async function post(
   port: number,
   path: string,
   params: Record<string, unknown>,
-  allowUnknownRouteCode = false,
 ): Promise<unknown | null> {
   let resp: Response;
   try {
@@ -102,9 +101,9 @@ async function post(
   }
   if (!data.ok) {
     // An older daemon answers an unknown route with 404 + "not found" and no
-    // `code`; a session miss carries `code: 'session_not_found'`. Passing
-    // `allowUnknownRouteCode` keeps the two apart for `/adopt`.
-    const code = allowUnknownRouteCode && resp.status === 404 && !data.code ? 'route_not_found' : data.code;
+    // `code`; a session miss carries `code: 'session_not_found'`. Tagging the
+    // route miss keeps the two apart for every path.
+    const code = resp.status === 404 && !data.code ? 'route_not_found' : data.code;
     throw new DaemonRequestError(data.error ?? 'daemon error', resp.status, code);
   }
   return data.result ?? null;
@@ -130,7 +129,7 @@ export async function adoptSession(
     );
   }
   try {
-    await post(port, '/adopt', { session_id: sessionId, api_key: apiKey }, true);
+    await post(port, '/adopt', { session_id: sessionId, api_key: apiKey });
   } catch (e) {
     if (e instanceof DaemonUnavailableError) {
       throw new DaemonDegradeError(
@@ -142,9 +141,8 @@ export async function adoptSession(
       // gone for good. Say so plainly instead of looping.
       throw new SessionNotFound((e as Error).message || 'session not found');
     }
-    if (e instanceof DaemonRequestError && e.status === 404) {
-      // The route itself is missing (no `session_not_found` code): the daemon
-      // loaded an older SDK build.
+    if (e instanceof DaemonRequestError && e.code === 'route_not_found') {
+      // The route itself is missing: the daemon loaded an older SDK build.
       throw new DaemonDegradeError(
         `daemon on port ${port} cannot re-attach session ${sessionId} (${e.message})`,
       );
@@ -168,7 +166,7 @@ export async function daemonRequest(
 ): Promise<unknown | null> {
   const port = daemonIpcPort(opts.port);
   try {
-    return await post(port, path, params, path === '/adopt');
+    return await post(port, path, params);
   } catch (e) {
     if (path === '/adopt' || path === '/rent' || !isDaemonSessionNotFound(e)) throw e;
     const sid = typeof params.session_id === 'string' && params.session_id ? params.session_id : null;

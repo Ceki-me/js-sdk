@@ -42,7 +42,7 @@ const SDK_VERSION: string = (() => {
     return 'unknown';
   }
 })();
-import type { Match, Profile } from './types.js';
+import type { ChatMessage, Match, Profile } from './types.js';
 
 const DAEMON_HOST = '127.0.0.1';
 
@@ -221,6 +221,7 @@ const _ENDPOINTS: Record<string, string> = {
   '/stop': '_handleStop',
   '/chat/send': '_handleChatSend',
   '/chat/next': '_handleChatNext',
+  '/chat/send-image': '_handleChatSendImage',
   '/chat/history': '_handleChatHistory',
   '/cdp': '_handleCdp',
   '/profile/export': '_handleProfileExport',
@@ -842,17 +843,50 @@ export class DaemonServer {
     return { message_id: result.messageId };
   }
 
+  private async _handleChatSendImage(params: Record<string, unknown>): Promise<{ message_id: string }> {
+    const sessionId = params.session_id as string;
+    const filePath = params.file_path as string;
+    const text = params.text as string | undefined;
+    if (!filePath) throw new Error('file_path required');
+    const entry = await this._sessionFor(sessionId);
+    if (text) await entry.browser.chat.send(text);
+    const result = await entry.browser.chat.sendImage(filePath);
+    return { message_id: result.messageId };
+  }
+
   private async _handleChatNext(params: Record<string, unknown>): Promise<Record<string, unknown> | null> {
     const sessionId = params.session_id as string;
-    const timeout = params.timeout as number ?? 60;
+    const timeout = typeof params.timeout === 'number' && params.timeout > 0 ? params.timeout : 60;
     const since = params.since as string | undefined;
     const entry = await this._sessionFor(sessionId);
+
     const msgs = await entry.browser.chat.history({ since });
     if (msgs.length > 0) {
       const m = msgs[0];
       return { from: m.sender_id, text: m.text, ts: m.created_at };
     }
-    return null;
+
+    // Nothing unread: wait for a message up to `timeout` seconds, like the
+    // one-shot path. Answering `null` immediately made `ceki chat <sid> next`
+    // a busy loop instead of a wait.
+    const msg = await new Promise<ChatMessage | null>((resolve) => {
+      let done = false;
+      const handler = (m: ChatMessage): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        entry.browser.chat.offMessage(handler);
+        resolve(m);
+      };
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        entry.browser.chat.offMessage(handler);
+        resolve(null);
+      }, timeout * 1000);
+      entry.browser.chat.onMessage(handler);
+    });
+    return msg ? { from: msg.sender_id, text: msg.text, ts: msg.created_at } : null;
   }
 
   private async _handleChatHistory(params: Record<string, unknown>): Promise<Record<string, unknown>[]> {
