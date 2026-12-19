@@ -29,7 +29,7 @@ function parseArgs(argv: string[]): Parsed {
   const positional: string[] = [];
   const flags: Record<string, string | string[] | boolean> = {};
   const boolFlags = new Set([
-    'daemon', 'persist', 'verbose', 'json', 'help',
+    'app', 'daemon', 'persist', 'verbose', 'json', 'help',
   ]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -106,9 +106,10 @@ function parseEnvFlags(list: string[]): Record<string, string> {
   return env;
 }
 
-async function cmdProviderRun(argv: string[]): Promise<number> {
+/** Translate `provider run` CLI flags into run options (daemon is the default). */
+export function parseProviderRunArgs(argv: string[]): ProviderRunOptions {
   const p = parseArgs(argv);
-  const opts: ProviderRunOptions = {
+  return {
     token: flagStr(p, 'token'),
     name: flagStr(p, 'name'),
     image: flagStr(p, 'image'),
@@ -118,7 +119,7 @@ async function cmdProviderRun(argv: string[]): Promise<number> {
     env: parseEnvFlags(flagList(p, 'env')),
     proxy: flagStr(p, 'proxy'),
     proxyBypass: flagStr(p, 'proxy-bypass'),
-    daemon: flagBool(p, 'daemon'),
+    daemon: !flagBool(p, 'app'),
     maxSessions: flagInt(p, 'max-sessions'),
     daemonPort: flagInt(p, 'daemon-port'),
     cdpStart: flagInt(p, 'cdp-start'),
@@ -130,6 +131,10 @@ async function cmdProviderRun(argv: string[]): Promise<number> {
     apiUrl: flagStr(p, 'api-url'),
     verbose: flagBool(p, 'verbose'),
   };
+}
+
+async function cmdProviderRun(argv: string[]): Promise<number> {
+  const opts = parseProviderRunArgs(argv);
   const spec = await runProvider(opts);
   // Never print the token back.
   const { token: _token, ...safe } = spec;

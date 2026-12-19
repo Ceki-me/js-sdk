@@ -139,7 +139,25 @@ describe('provider: docker run argv', () => {
   it('omits daemon envs when daemon=false and adds pseudo-yandex flavor', () => {
     const args = buildRunArgs({ ...base, daemon: false, flavor: 'pseudo-yandex' });
     expect(args).not.toContain('CEKI_DAEMON=1');
+    expect(args).toContain('CEKI_DAEMON=0');
+    expect(args.join(' ')).not.toContain('CEKI_DAEMON_MAX_SESSIONS');
+    expect(args.join(' ')).not.toContain('CEKI_DAEMON_PORT');
     expect(args).toContain('CEKI_PROVIDER_BROWSER=pseudo-yandex');
+  });
+
+  it('defaults to daemon mode when the daemon flag is absent', () => {
+    const { daemon: _drop, ...noFlag } = base;
+    const args = buildRunArgs(noFlag as ProviderSpec);
+    expect(args).toContain('CEKI_DAEMON=1');
+  });
+});
+
+describe('provider: run CLI parsing', () => {
+  it('daemon is the default; --app opts into app mode', async () => {
+    const { parseProviderRunArgs } = await import('../src/provider-cli.js');
+    expect(parseProviderRunArgs(['--token', 't']).daemon).toBe(true);
+    expect(parseProviderRunArgs(['--token', 't', '--daemon']).daemon).toBe(true);
+    expect(parseProviderRunArgs(['--token', 't', '--app']).daemon).toBe(false);
   });
 });
 
