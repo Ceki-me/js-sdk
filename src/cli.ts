@@ -681,8 +681,14 @@ async function cmdChat(sid: string, action: string, args: string[]): Promise<voi
     try {
       const lastSeen = getLastSeenTs(sid);
       const msgs = await browser.chat.history({ since: lastSeen ?? undefined });
-      if (msgs.length > 0) {
-        const m = msgs[0];
+      // The chat service ignores `since` and returns the newest `limit`
+      // messages ASC — filter client-side so the same message is not
+      // returned on every call, and take the newest unread.
+      const unread = msgs.filter(
+        (m) => !m.deleted_at && (!lastSeen || m.created_at > lastSeen),
+      );
+      if (unread.length > 0) {
+        const m = unread[unread.length - 1];
         updateLastSeenTs(sid, m.created_at);
         out({ from: m.sender_id, text: m.text, ts: m.created_at });
       } else {
@@ -691,17 +697,18 @@ async function cmdChat(sid: string, action: string, args: string[]): Promise<voi
           const timer = setTimeout(() => {
             if (!resolved) {
               resolved = true;
+              browser.chat.offMessage(handler);
               resolve(null);
             }
           }, timeout * 1000);
 
           const handler = (msg: ChatMessage): void => {
-            if (!resolved) {
-              resolved = true;
-              clearTimeout(timer);
-              browser.chat.offMessage(handler);
-              resolve(msg);
-            }
+            if (resolved) return;
+            if (msg.deleted_at || (lastSeen && msg.created_at <= lastSeen)) return;
+            resolved = true;
+            clearTimeout(timer);
+            browser.chat.offMessage(handler);
+            resolve(msg);
           };
           browser.chat.onMessage(handler);
         });

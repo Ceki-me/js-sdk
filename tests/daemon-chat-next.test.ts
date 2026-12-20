@@ -93,3 +93,42 @@ describe('daemon chat next', () => {
     expect(browser.chat.sendImage).toHaveBeenCalledWith('/tmp/a.png');
   });
 });
+
+describe('daemon chat next: server ignores `since`', () => {
+  let server: DaemonServer;
+  let historyResult: ChatMessage[];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    server = new DaemonServer('127.0.0.1', 18994);
+    historyResult = [];
+    const chat = { history: vi.fn(async () => historyResult), onMessage: vi.fn(), offMessage: vi.fn() };
+    const browser = { sessionId: 'sess-chat', chat, waitUntilEnded: () => new Promise(() => {}), scheduleId: 1 };
+    (server as any)._sessions.set('sess-chat', { client: {}, browser });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('filters already-seen messages client-side and returns the newest unread', async () => {
+    historyResult = [
+      msg({ id: 'old', text: 'old', created_at: '2026-12-19T08:00:00Z' }),
+      msg({ id: 'mid', text: 'mid', created_at: '2026-12-19T08:30:00Z' }),
+      msg({ id: 'newest', text: 'newest', created_at: '2026-12-19T09:00:00Z' }),
+    ];
+    const res = await (server as any)._handleChatNext({
+      session_id: 'sess-chat', timeout: 5, since: '2026-12-19T08:10:00Z',
+    });
+    expect(res).toEqual({ from: 7, text: 'newest', ts: '2026-12-19T09:00:00Z' });
+  });
+
+  it('returns null (waits) when every message is at or before since', async () => {
+    historyResult = [msg({ id: 'old', text: 'old', created_at: '2026-12-19T08:00:00Z' })];
+    const p = (server as any)._handleChatNext({
+      session_id: 'sess-chat', timeout: 5, since: '2026-12-19T09:00:00Z',
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    await expect(p).resolves.toBeNull();
+  });
+});

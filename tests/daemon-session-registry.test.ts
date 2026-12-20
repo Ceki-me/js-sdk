@@ -209,3 +209,32 @@ describe('daemon session registry', () => {
     await until(() => !(server as any)._clients.has('key-A'));
   });
 });
+
+describe('daemon cold-start single-flight', () => {
+  let server: DaemonServer;
+
+  beforeEach(() => {
+    MockWebSocket.reset();
+    process.env.CEKI_FORCE_WS = '1';
+    process.env.CEKI_HUMAN_DISABLE = '1';
+    server = new DaemonServer('127.0.0.1', 18993);
+  });
+
+  afterEach(() => {
+    delete process.env.CEKI_FORCE_WS;
+    delete process.env.CEKI_HUMAN_DISABLE;
+  });
+
+  it('parallel _clientFor on a cold daemon opens exactly one relay socket', async () => {
+    const [a, b, c] = await Promise.all([
+      (server as any)._clientFor('key-A'),
+      (server as any)._clientFor('key-A'),
+      (server as any)._clientFor('key-A'),
+    ]);
+
+    expect(b).toBe(a);
+    expect(c).toBe(a);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect((server as any)._clients.get('key-A')).toBe(a);
+  });
+});

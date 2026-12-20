@@ -20,7 +20,7 @@ import { Client } from './client.js';
 import type { Browser } from './browser.js';
 import { cekiHome } from './state.js';
 import { resolveConfig } from './config.js';
-import { ConnectionLost, SessionExpired, SessionNotFound, TimeoutError } from './errors.js';
+import { CaptchaTimeoutError, ConnectionLost, SessionExpired, SessionNotFound, TimeoutError } from './errors.js';
 
 /**
  * Version of the SDK this process loaded, read from the published manifest.
@@ -263,6 +263,16 @@ export class DaemonServer {
    * sending several `resume` messages for it.
    */
   private _reattaching: Map<string, Promise<Browser>> = new Map();
+  /**
+   * Single-flight per API key for opening a shared client.
+   *
+   * Two parallel /rent on a cold daemon both saw no cached client and both
+   * called Client.create(): two relay sockets under one agent token, one of
+   * them dropped from `_clients` and never closed — the relay routes to the
+   * newest socket, so the surviving one goes deaf. The first caller creates
+   * the client; the rest wait for the same promise.
+   */
+  private _connecting: Map<string, Promise<Client>> = new Map();
 
   constructor(host: string = DAEMON_HOST, port?: number) {
     this.host = host;
@@ -412,27 +422,41 @@ export class DaemonServer {
   private async _clientFor(apiKey: string): Promise<Client> {
     const cached = this._clients.get(apiKey);
     if (cached?.isConnected) return cached;
-    if (cached) {
-      this._clients.delete(apiKey);
-      // The old client is done either way: a disconnected client with no
-      // sessions is a husk (its reconnect, if any, has nothing to bring back),
-      // and one that still holds sessions is mid-reconnect — its reconnect
-      // would resume those sessions on a rival socket and take delivery back
-      // from the replacement below. It is disconnected, and its sessions are
-      // re-attached on the fresh client.
-      try { await cached.disconnect(); } catch { /* ignore */ }
+    // Two parallel /rent on a cold daemon: the second caller must wait for
+    // the socket the first is opening instead of opening a rival one.
+    const pending = this._connecting.get(apiKey);
+    if (pending) return pending;
+    const attempt = (async () => {
+      const again = this._clients.get(apiKey);
+      if (again?.isConnected) return again;
+      if (again) {
+        this._clients.delete(apiKey);
+        // The old client is done either way: a disconnected client with no
+        // sessions is a husk (its reconnect, if any, has nothing to bring back),
+        // and one that still holds sessions is mid-reconnect — its reconnect
+        // would resume those sessions on a rival socket and take delivery back
+        // from the replacement below. It is disconnected, and its sessions are
+        // re-attached on the fresh client.
+        try { await again.disconnect(); } catch { /* ignore */ }
+      }
+      const client = await Client.create(apiKey, connectOptions());
+      this._clients.set(apiKey, client);
+      // A rent that times out at 90s can still be matched by the relay later.
+      // That session is live and billing; hand it to the daemon instead of
+      // leaving it unowned.
+      client.onLateMatch((m) => { void this._adoptLateMatch(apiKey, m); });
+      // The key's sessions were on the old socket; the relay will not route to
+      // them until they are resumed on this one. Not awaited: a rent should not
+      // wait behind other sessions' resumes.
+      void this._reattachSessions(apiKey, client);
+      return client;
+    })();
+    this._connecting.set(apiKey, attempt);
+    try {
+      return await attempt;
+    } finally {
+      if (this._connecting.get(apiKey) === attempt) this._connecting.delete(apiKey);
     }
-    const client = await Client.create(apiKey, connectOptions());
-    this._clients.set(apiKey, client);
-    // A rent that times out at 90s can still be matched by the relay later.
-    // That session is live and billing; hand it to the daemon instead of
-    // leaving it unowned.
-    client.onLateMatch((m) => { void this._adoptLateMatch(apiKey, m); });
-    // The key's sessions were on the old socket; the relay will not route to
-    // them until they are resumed on this one. Not awaited: a rent should not
-    // wait behind other sessions' resumes.
-    void this._reattachSessions(apiKey, client);
-    return client;
   }
 
   /**
@@ -861,8 +885,15 @@ export class DaemonServer {
     const entry = await this._sessionFor(sessionId);
 
     const msgs = await entry.browser.chat.history({ since });
-    if (msgs.length > 0) {
-      const m = msgs[0];
+    // The chat service ignores `since` and returns the newest `limit`
+    // messages ASC, so a message already seen comes back on every call.
+    // Filter client-side against `since` and take the newest unread (the
+    // last item — the list is oldest-first).
+    const unread = msgs.filter(
+      (m) => !m.deleted_at && (!since || m.created_at > since),
+    );
+    if (unread.length > 0) {
+      const m = unread[unread.length - 1];
       return { from: m.sender_id, text: m.text, ts: m.created_at };
     }
 
@@ -873,6 +904,7 @@ export class DaemonServer {
       let done = false;
       const handler = (m: ChatMessage): void => {
         if (done) return;
+        if (m.deleted_at || (since && m.created_at <= since)) return;
         done = true;
         clearTimeout(timer);
         entry.browser.chat.offMessage(handler);
@@ -943,18 +975,31 @@ export class DaemonServer {
     const completion = params.completion as number ?? 120;
     const manual = params.manual as boolean ?? false;
     const entry = await this._sessionFor(sessionId);
-    const result = await entry.browser.requestCaptcha({
-      acceptanceTimeout: acceptance,
-      completionTimeout: completion,
-      autoAccept: !manual,
-    });
-    return {
-      solved: result.solved,
-      proof_message_id: result.proofMessageId,
-      cancel_reason: result.cancelReason,
-      child_event_id: result.childEventId,
-      correction_id: result.correctionId,
-    };
+    try {
+      const result = await entry.browser.requestCaptcha({
+        acceptanceTimeout: acceptance,
+        completionTimeout: completion,
+        autoAccept: !manual,
+      });
+      return {
+        solved: result.solved,
+        proof_message_id: result.proofMessageId,
+        cancel_reason: result.cancelReason,
+        child_event_id: result.childEventId,
+        correction_id: result.correctionId,
+      };
+    } catch (e) {
+      if (e instanceof CaptchaTimeoutError) {
+        // Same shape the one-shot CLI path outputs on a timeout.
+        return {
+          solved: false,
+          cancel_reason: `timeout:${e.phase}`,
+          child_event_id: null,
+          correction_id: null,
+        };
+      }
+      throw e;
+    }
   }
 }
 
