@@ -137,6 +137,15 @@ Rent a browser by schedule ID. Waits up to 60s for a match. Options:
 
 Resume an existing session within its 120s grace window.
 
+### `client.joinSession(sessionId, opts?) -> Browser`
+
+Join an already-running session as a controller (e.g. an invitation / join
+link to a live session). Sends the relay's `join` message and resolves once the
+relay answers `join_ok`. The session already exists, so there is no rent and no
+API call; `join_ok` carries only the session id — pass `opts.scheduleId` when
+you know the browser's schedule id if you need `browser.scheduleId`, and fetch
+chat topic metadata separately (`GET /api/sessions/{id}`).
+
 ### `client.close()`
 
 Close all sessions and the connection.

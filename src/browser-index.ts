@@ -61,6 +61,7 @@ export type {
   Profile,
   VaultEnvelope,
   RentOptions,
+  JoinSessionOptions,
   ScreenshotOptions,
   ScreencastOptions,
   ScrollOptions,
