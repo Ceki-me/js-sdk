@@ -22,7 +22,7 @@ import { HumanProfile } from './humanize/profile.js';
 import { WebRTCTransport } from './webrtc.js';
 import { ClientVault } from './vault.js';
 import type { RTCIceServer } from './webrtc.js';
-import type { ConnectOptions, BrowserOption, Match, RentOptions, SessionInfo, SubscriptionInfo } from './types.js';
+import type { ConnectOptions, BrowserOption, JoinSessionOptions, Match, RentOptions, SessionInfo, SubscriptionInfo } from './types.js';
 
 const BACKOFF_SCHEDULE = [1, 2, 4, 8, 16, 32, 60];
 const MAX_RECONNECT_ATTEMPTS = 10;
@@ -92,6 +92,14 @@ interface PendingAttach {
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
   opts?: RentOptions;
+}
+
+interface PendingJoin {
+  sessionId: string;
+  resolve: (match: Match) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+  opts?: JoinSessionOptions;
 }
 
 export class Client {
@@ -232,6 +240,7 @@ export class Client {
   private _pendingRents: PendingRent[] = [];
   private _pendingResumes: Map<string, PendingResume> = new Map(); // keyed by sessionId
   private _pendingAttaches: Map<number, PendingAttach> = new Map(); // keyed by scheduleId
+  private _pendingJoins: Map<string, PendingJoin> = new Map(); // keyed by sessionId
 
   private _connectResolve: (() => void) | null = null;
   private _connectReject: ((err: Error) => void) | null = null;
@@ -532,6 +541,56 @@ export class Client {
   }
 
   /**
+   * Join an existing session by id as a controller (multi-renter join).
+   *
+   * This is the relay's `join` message — the flow a user circuit takes when
+   * an invitation / "join" link points at a live session that is already
+   * running. Unlike `resume()` (a holder reclaiming its own session) and
+   * `join(scheduleId)` (`attach` by schedule), the caller here may be a
+   * second renter of the same session, so the relay registers it in the
+   * session's renter slot and answers `join_ok` with the session id.
+   *
+   * `join_ok` carries only the session id — the relay does not echo the
+   * schedule/chat metadata on this path — so `opts.scheduleId` (when the
+   * caller knows it) fills the Browser's schedule id; chat topic and provider
+   * metadata are fetched separately by the caller (GET /api/sessions/{id}).
+   */
+  async joinSession(sessionId: string, opts?: JoinSessionOptions): Promise<Browser> {
+    return this._joinSession(sessionId, opts);
+  }
+
+  private async _joinSession(sessionId: string, opts?: JoinSessionOptions): Promise<Browser> {
+    const match = await new Promise<Match>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this._pendingJoins.delete(sessionId);
+        reject(new TimeoutError('Join timed out after 20s'));
+      }, 20000);
+
+      this._pendingJoins.set(sessionId, { sessionId, resolve, reject, timer, opts });
+      try {
+        this._wsSend({ type: 'join', session_id: sessionId });
+      } catch (e) {
+        clearTimeout(timer);
+        this._pendingJoins.delete(sessionId);
+        reject(e as Error);
+      }
+    });
+
+    await this._startP2PFor(String(match.session_id));
+
+    const humanizer = this._resolveHumanizer(opts);
+    const browser = new Browser(this, match, humanizer);
+    this._activeBrowsers.set(browser.sessionId, browser);
+    if (opts?.maskingMode) {
+      browser.configure({ maskingMode: true }).catch(() => {});
+    }
+    if (opts?.fingerprint) {
+      browser.configure({ fingerprint: opts.fingerprint }).catch(() => {});
+    }
+    return browser;
+  }
+
+  /**
    * Resume or attach to a session that already exists, then bring P2P up.
    *
    * Both paths used to skip P2P entirely: only `rent()` called `_initP2P`, so
@@ -692,6 +751,12 @@ export class Client {
       pending.reject(err);
     }
     this._pendingAttaches.clear();
+
+    for (const pending of this._pendingJoins.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(err);
+    }
+    this._pendingJoins.clear();
   }
 
   // --- Private methods ---
@@ -1004,6 +1069,10 @@ export class Client {
         this._onAttachFailed(msg);
         break;
 
+      case 'join_ok':
+        this._onJoinOk(msg);
+        break;
+
       case 'cdp_response':
         if (sessionId) {
           const browser = this._activeBrowsers.get(sessionId);
@@ -1301,6 +1370,32 @@ export class Client {
     pending.reject(new CekiBrowserError(reason));
   }
 
+  private _onJoinOk(msg: Record<string, unknown>): void {
+    const sessionId = String(msg.session_id ?? '');
+    const pending = this._pendingJoins.get(sessionId);
+    if (!pending) return;
+
+    clearTimeout(pending.timer);
+    this._pendingJoins.delete(sessionId);
+
+    // join_ok is minimal on the relay side ({ type, session_id }); if a
+    // future relay includes the metadata, take it, otherwise fall back to
+    // what the caller supplied through opts.
+    const scheduleId = Number(msg.schedule_id ?? pending.opts?.scheduleId ?? 0);
+
+    const match: Match = {
+      session_id: sessionId,
+      schedule_id: Number.isFinite(scheduleId) ? scheduleId : 0,
+      event_id: msg.event_id != null ? String(msg.event_id) : null,
+      chat_topic_id: msg.chat_topic_id ? String(msg.chat_topic_id) : null,
+      provider_user_id: msg.provider_user_id != null ? Number(msg.provider_user_id) : null,
+      started_at: Date.now(),
+      browser_info: (msg.browser_info as Record<string, unknown>) ?? {},
+    };
+
+    pending.resolve(match);
+  }
+
   private _onError(msg: Record<string, unknown>): void {
     const code = Number(msg.code ?? 0);
     const reason = String(msg.reason ?? msg.message ?? '').trim();
@@ -1351,11 +1446,13 @@ export class Client {
         break;
       case -1015:
         err = new ProviderOffline(reason || undefined);
-        this._rejectFirstPendingRent(err);
+        if (this._pendingRents.length > 0) this._rejectFirstPendingRent(err);
+        else this._rejectFirstPendingJoin(new CekiBrowserError(reason || 'join rejected'));
         break;
       default:
         err = new CekiBrowserError(reason || `relay error ${code}`);
-        this._rejectFirstPendingRent(err);
+        if (this._pendingRents.length > 0) this._rejectFirstPendingRent(err);
+        else this._rejectFirstPendingJoin(err);
         break;
     }
   }
@@ -1364,6 +1461,20 @@ export class Client {
     const pending = this._pendingRents.shift();
     if (pending) {
       clearTimeout(pending.timer);
+      pending.reject(err);
+    }
+  }
+
+  private _rejectFirstPendingJoin(err: Error): void {
+    const first = this._pendingJoins.values().next();
+    if (first.done) return;
+    const pending = first.value;
+    clearTimeout(pending.timer);
+    this._pendingJoins.delete(pending.sessionId);
+    const msg = err.message || '';
+    if (/session_not_found|not_found/.test(msg)) {
+      pending.reject(new SessionNotFound(msg));
+    } else {
       pending.reject(err);
     }
   }

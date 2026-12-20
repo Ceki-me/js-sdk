@@ -46,6 +46,7 @@ export type {
   VaultProfile,
   SettableCookie,
   RentOptions,
+  JoinSessionOptions,
   ProxyConfig,
   ScreenshotOptions,
   ScreencastOptions,

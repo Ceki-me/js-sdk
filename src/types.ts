@@ -104,6 +104,19 @@ export interface RentOptions {
   subscriptionId?: number;
 }
 
+/**
+ * Options for `joinSession()` — joining an already-running session as a
+ * controller via the relay's `join` message.
+ */
+export interface JoinSessionOptions extends RentOptions {
+  /**
+   * Schedule (browser) id the session belongs to, when the caller knows it.
+   * The relay's `join_ok` carries only the session id, so this is what fills
+   * `Browser.scheduleId` for a joined session (0 when omitted).
+   */
+  scheduleId?: number;
+}
+
 /** A CloudBrowser (type 3) subscription returned by `mySubscriptions()`. */
 export interface SubscriptionInfo {
   subscription_id: number;
