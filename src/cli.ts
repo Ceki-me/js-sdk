@@ -21,6 +21,7 @@ import type { Browser } from './browser.js';
 import { cmdContract, cmdHire, cmdTimelog } from './contract-cli.js';
 import { DaemonServer, checkHealth, daemonVersion, isRunning, pidFileFor, sameContour } from './daemon.js';
 import { onDiskVersion, restartDaemon, syncDaemonVersion } from './daemon-sync.js';
+import { daemonRequest } from './daemon-ipc.js';
 import { spawn } from 'node:child_process';
 
 /** Load ~/.ceki/config KEY=VALUE lines into process.env (env wins). Silently skip if missing. */
@@ -86,34 +87,53 @@ async function closeClient(client: Client): Promise<void> {
 
 /**
  * Send a request to the daemon IPC. Caller MUST check isRunning() first.
- * Throws on daemon error, returns the result data (null for void handlers).
- */
-/**
- * Warn on stderr and fall through to the one-shot path.
  *
- * A daemon that is merely *running* is not a daemon that knows this route: an
- * older build answers `/vault/apply` with 404, and `isRunning()` only checks
- * liveness. Treating that as fatal would take `vault apply`, `vault save` and
- * `wait` out of service until the daemon is restarted, so every daemon-side
- * problem degrades to the one-shot path instead — the same rental is resumed
- * there (no new rent is created), which is exactly what these commands did
- * before the routes existed.
+ * Session-scoped requests self-heal: a session the daemon does not know is
+ * re-attached on the daemon's own socket and the request retried once (see
+ * `daemonRequest` in daemon-ipc.ts).
  */
-function _daemonFallback(path: string, e: unknown): void {
-  const msg = (e as Error)?.message ?? String(e);
-  process.stderr.write(`daemon ${path} unavailable (${msg}), falling back to one-shot\n`);
+async function _daemonRequest(path: string, params: Record<string, unknown> = {}): Promise<unknown | null> {
+  return daemonRequest(path, params);
 }
 
-async function _daemonRequest(path: string, params: Record<string, unknown> = {}): Promise<unknown | null> {
-  const port = Number.parseInt(process.env.CEKI_DAEMON_PORT ?? '18777', 10);
-  const resp = await fetch(`http://127.0.0.1:${port}${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
-  });
-  const data = await resp.json() as { ok: boolean; result?: unknown; error?: string };
-  if (!data.ok) throw new Error(data.error ?? 'daemon error');
-  return data.result ?? null;
+/**
+ * A daemon-side failure on a command.
+ *
+ * A session the relay no longer knows (SessionNotFound) is a terminal answer:
+ * exit 3 / `session_not_found`, the same as the one-shot path.
+ *
+ * A daemon that is alive is holding the relay socket for this API key. The
+ * relay addresses a renter by id and the newest socket takes over delivery,
+ * so having the CLI open its own connection while the daemon serves rentals
+ * steals every (re)connect's responses from the sessions the daemon holds.
+ * That is why a daemon-side failure on a live daemon is reported as such
+ * (exit 6) instead of falling back to one-shot: the fix for the rental is in
+ * the daemon (retry, `ceki daemon restart` when it is stuck), not a second
+ * socket. One-shot stays the path when no daemon is running at all.
+ */
+function _daemonCommandFailed(path: string, e: unknown): void {
+  if (e instanceof SessionNotFound) throw e;
+  err(`${path}: daemon error: ${(e as Error)?.message ?? String(e)}`, 'daemon');
+  process.exit(6);
+}
+
+/**
+ * Register a one-shot rent with the daemon, best effort.
+ *
+ * A rent that the CLI made itself (the daemon was not running, or the daemon's
+ * /rent failed and the CLI fell back) lives on the relay but not in the
+ * daemon's registry. If a daemon happens to be running, hand it the session
+ * right away so the next command does not have to self-heal first.
+ */
+async function _adoptIntoDaemon(sessionId: string): Promise<void> {
+  try {
+    if (!(await isRunning())) return;
+    const apiKey = process.env.CEKI_AGENT_TOKEN ?? process.env.CEKI_API_KEY;
+    if (!apiKey) return;
+    await daemonRequest('/adopt', { session_id: sessionId, api_key: apiKey });
+  } catch {
+    /* the command still succeeded — the next one will retry via /adopt */
+  }
 }
 
 function parseBool(val: string): boolean {
@@ -201,8 +221,14 @@ async function cmdRent(args: string[]): Promise<void> {
       });
       return;
     } catch (e) {
-      // Daemon error — transparent fallback to one-shot
-      process.stderr.write(`daemon error (${(e as Error).message}), falling back to one-shot\n`);
+      // A live daemon holds the key's relay socket. Renting one-shot would
+      // open a second socket under the same token, and the relay routes to
+      // the newest socket — the daemon's rentals would stop receiving their
+      // responses. So a daemon-side failure is reported, not worked around
+      // with a one-shot rent; a rent the daemon timed out at 90s is adopted
+      // when it matches late (see daemon.ts `_adoptLateMatch`).
+      err(`rent: daemon error: ${(e as Error).message}`, 'daemon');
+      process.exit(6);
     }
   }
 
@@ -215,8 +241,10 @@ async function cmdRent(args: string[]): Promise<void> {
   const vaultArg = vault ? (Number.isNaN(Number(vault)) ? JSON.parse(vault) : Number(vault)) : undefined;
 
   const client = await connect(apiKey, connectOptions());
+  let leasedSessionId: string | null = null;
   try {
     const browser = await client.rent(scheduleId, { human: null, fingerprint: fpData, mode, vault: vaultArg, slot: slot ?? undefined });
+    leasedSessionId = browser.sessionId;
     saveSession(browser.sessionId, {
       session_id: browser.sessionId,
       chat_topic_id: browser.chatTopicId,
@@ -232,6 +260,9 @@ async function cmdRent(args: string[]): Promise<void> {
   } finally {
     await closeClient(client);
   }
+  // The rental exists on the relay; if a daemon is up, let it hold the session
+  // so follow-up commands go through it instead of self-healing on first use.
+  if (leasedSessionId) await _adoptIntoDaemon(leasedSessionId);
 }
 
 async function cmdSearch(args: string[]): Promise<void> {
@@ -245,14 +276,13 @@ async function cmdSearch(args: string[]): Promise<void> {
     }
   }
 
+  // Plain HTTPS: no relay socket. Connecting here would be a second WS under
+  // the agent token and the relay routes to the newest socket — it would take
+  // delivery from a running daemon's rentals.
   const apiKey = getApiKey();
-  const client = await connect(apiKey, connectOptions());
-  try {
-    const results = await client.search(filters, limit);
-    out(results);
-  } finally {
-    await closeClient(client);
-  }
+  const client = new Client(apiKey, connectOptions());
+  const results = await client.search(filters, limit);
+  out(results);
 }
 
 async function cmdSessions(args: string[]): Promise<void> {
@@ -265,44 +295,36 @@ async function cmdSessions(args: string[]): Promise<void> {
     else if (args[i] === '--limit' && args[i + 1]) limit = Number(args[++i]);
   }
   const apiKey = getApiKey();
-  const client = await connect(apiKey, connectOptions());
-  try {
-    const results = await client.listSessions({ active: !showAll, limit });
-    if (jsonOutput) {
-      out(results);
-    } else {
-      if (!results.length) {
-        process.stdout.write('No sessions found.\n');
-        return;
-      }
-      const header = 'SID'.padEnd(8) + 'SCHEDULE'.padEnd(10) + 'STARTED'.padEnd(22) + 'DURATION'.padEnd(10) + 'EARNED'.padEnd(9) + 'STATUS'.padEnd(10) + 'RENTER'.padEnd(16) + 'PROVIDER';
-      process.stdout.write(header + '\n');
-      for (const s of results) {
-        const started = s.started_at ?? '—';
-        const mins = Math.floor(s.duration / 60);
-        const secs = s.duration % 60;
-        const dur = `${mins}:${String(secs).padStart(2, '0')}`;
-        const earned = `$${s.earned.toFixed(2)}`;
-        const renter = (s.renter as Record<string, string>)?.name ?? '—';
-        const provider = (s.provider as Record<string, string>)?.name ?? '—';
-        const line = String(s.id).padEnd(8) + String(s.schedule_id).padEnd(10) + started.padEnd(22) + dur.padEnd(10) + earned.padEnd(9) + s.status.padEnd(10) + renter.padEnd(16) + provider;
-        process.stdout.write(line + '\n');
-      }
+  const client = new Client(apiKey, connectOptions()); // HTTPS only, no relay WS
+  const results = await client.listSessions({ active: !showAll, limit });
+  if (jsonOutput) {
+    out(results);
+  } else {
+    if (!results.length) {
+      process.stdout.write('No sessions found.\n');
+      return;
     }
-  } finally {
-    await closeClient(client);
+    const header = 'SID'.padEnd(8) + 'SCHEDULE'.padEnd(10) + 'STARTED'.padEnd(22) + 'DURATION'.padEnd(10) + 'EARNED'.padEnd(9) + 'STATUS'.padEnd(10) + 'RENTER'.padEnd(16) + 'PROVIDER';
+    process.stdout.write(header + '\n');
+    for (const s of results) {
+      const started = s.started_at ?? '—';
+      const mins = Math.floor(s.duration / 60);
+      const secs = s.duration % 60;
+      const dur = `${mins}:${String(secs).padStart(2, '0')}`;
+      const earned = `$${s.earned.toFixed(2)}`;
+      const renter = (s.renter as Record<string, string>)?.name ?? '—';
+      const provider = (s.provider as Record<string, string>)?.name ?? '—';
+      const line = String(s.id).padEnd(8) + String(s.schedule_id).padEnd(10) + started.padEnd(22) + dur.padEnd(10) + earned.padEnd(9) + s.status.padEnd(10) + renter.padEnd(16) + provider;
+      process.stdout.write(line + '\n');
+    }
   }
 }
 
 async function cmdMyBrowsers(): Promise<void> {
   const apiKey = getApiKey();
-  const client = await connect(apiKey, connectOptions());
-  try {
-    const results = await client.myBrowsers();
-    out(results);
-  } finally {
-    await closeClient(client);
-  }
+  const client = new Client(apiKey, connectOptions()); // HTTPS only, no relay WS
+  const results = await client.myBrowsers();
+  out(results);
 }
 
 async function cmdSnapshot(sid: string, args: string[]): Promise<void> {
@@ -328,8 +350,7 @@ async function cmdSnapshot(sid: string, args: string[]): Promise<void> {
       });
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonCommandFailed('/snapshot', e);
     }
   }
 
@@ -375,8 +396,7 @@ async function cmdPage(sid: string, args: string[]): Promise<void> {
       out(result);
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonCommandFailed('/page', e);
     }
   }
 
@@ -410,8 +430,7 @@ async function cmdAction(sid: string, args: string[]): Promise<void> {
       out(result);
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonCommandFailed('/action', e);
     }
   }
 
@@ -443,8 +462,7 @@ async function cmdNavigate(sid: string, args: string[]): Promise<void> {
       out(result);
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonCommandFailed('/navigate', e);
     }
   }
   // Fallback to one-shot
@@ -478,8 +496,7 @@ async function cmdClick(sid: string, args: string[]): Promise<void> {
       out({ ok: true, pointer: [x, y] });
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonCommandFailed('/click', e);
     }
   }
   // Fallback to one-shot
@@ -520,8 +537,7 @@ async function cmdType(sid: string, args: string[]): Promise<void> {
       out({ ok: true });
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonCommandFailed('/type', e);
     }
   }
   // Fallback to one-shot
@@ -553,8 +569,7 @@ async function cmdScroll(sid: string, args: string[]): Promise<void> {
       out({ ok: true });
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonCommandFailed('/scroll', e);
     }
   }
   // Fallback to one-shot
@@ -571,21 +586,33 @@ async function cmdScroll(sid: string, args: string[]): Promise<void> {
 }
 
 async function cmdChat(sid: string, action: string, args: string[]): Promise<void> {
-  // send-image is not available via daemon — keep one-shot only
   if (action === 'send-image') {
+    let imagePath: string | null = null;
+    let text: string | undefined;
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '--image' && args[i + 1]) imagePath = args[++i];
+      if (args[i] === '--text' && args[i + 1]) text = args[++i];
+    }
+    if (!imagePath) {
+      err('--image is required', 'args');
+      process.exit(1);
+    }
+    // Through the daemon when it is running: a one-shot socket here would be
+    // a second connection under the agent token (relay routes to the newest).
+    if (await isRunning()) {
+      try {
+        const params: Record<string, unknown> = { session_id: sid, file_path: imagePath };
+        if (text) params.text = text;
+        const result = await _daemonRequest('/chat/send-image', params) as Record<string, unknown>;
+        out({ ok: true, message_id: result.message_id });
+        return;
+      } catch (e) {
+        _daemonCommandFailed('/chat/send-image', e);
+      }
+    }
     const apiKey = getApiKey();
     const [client, browser] = await resumeBrowser(apiKey, sid);
     try {
-      let imagePath: string | null = null;
-      let text: string | undefined;
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === '--image' && args[i + 1]) imagePath = args[++i];
-        if (args[i] === '--text' && args[i + 1]) text = args[++i];
-      }
-      if (!imagePath) {
-        err('--image is required', 'args');
-        process.exit(1);
-      }
       if (text) {
         await browser.chat.send(text);
       }
@@ -610,8 +637,7 @@ async function cmdChat(sid: string, action: string, args: string[]): Promise<voi
         out({ ok: true, message_id: result.message_id });
         return;
       } catch (e) {
-        err((e as Error).message, 'daemon');
-        process.exit(6);
+        _daemonCommandFailed('/chat/send', e);
       }
     }
     const apiKey = getApiKey();
@@ -638,14 +664,16 @@ async function cmdChat(sid: string, action: string, args: string[]): Promise<voi
         const result = await _daemonRequest('/chat/next', params);
         if (result !== null) {
           const r = result as Record<string, unknown>;
+          // Remember what was delivered so the next `chat next` does not
+          // return the same message again (the one-shot path does this too).
+          if (typeof r.ts === 'string' && r.ts) updateLastSeenTs(sid, r.ts);
           out({ from: r.from, text: r.text, ts: r.ts });
         } else {
           out(null);
         }
         return;
       } catch (e) {
-        err((e as Error).message, 'daemon');
-        process.exit(6);
+        _daemonCommandFailed('/chat/next', e);
       }
     }
     const apiKey = getApiKey();
@@ -653,8 +681,14 @@ async function cmdChat(sid: string, action: string, args: string[]): Promise<voi
     try {
       const lastSeen = getLastSeenTs(sid);
       const msgs = await browser.chat.history({ since: lastSeen ?? undefined });
-      if (msgs.length > 0) {
-        const m = msgs[0];
+      // The chat service ignores `since` and returns the newest `limit`
+      // messages ASC — filter client-side so the same message is not
+      // returned on every call, and take the newest unread.
+      const unread = msgs.filter(
+        (m) => !m.deleted_at && (!lastSeen || m.created_at > lastSeen),
+      );
+      if (unread.length > 0) {
+        const m = unread[unread.length - 1];
         updateLastSeenTs(sid, m.created_at);
         out({ from: m.sender_id, text: m.text, ts: m.created_at });
       } else {
@@ -663,17 +697,18 @@ async function cmdChat(sid: string, action: string, args: string[]): Promise<voi
           const timer = setTimeout(() => {
             if (!resolved) {
               resolved = true;
+              browser.chat.offMessage(handler);
               resolve(null);
             }
           }, timeout * 1000);
 
           const handler = (msg: ChatMessage): void => {
-            if (!resolved) {
-              resolved = true;
-              clearTimeout(timer);
-              browser.chat.offMessage(handler);
-              resolve(msg);
-            }
+            if (resolved) return;
+            if (msg.deleted_at || (lastSeen && msg.created_at <= lastSeen)) return;
+            resolved = true;
+            clearTimeout(timer);
+            browser.chat.offMessage(handler);
+            resolve(msg);
           };
           browser.chat.onMessage(handler);
         });
@@ -714,8 +749,7 @@ async function cmdChat(sid: string, action: string, args: string[]): Promise<voi
         out(await _daemonRequest('/chat/history', params));
         return;
       } catch (e) {
-        err((e as Error).message, 'daemon');
-        process.exit(6);
+        _daemonCommandFailed('/chat/history', e);
       }
     }
     const apiKey = getApiKey();
@@ -738,11 +772,11 @@ async function cmdStop(sid: string): Promise<void> {
   if (await isRunning()) {
     try {
       await _daemonRequest('/stop', { session_id: sid });
+      deleteSession(sid);
       out({ ok: true });
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonCommandFailed('/stop', e);
     }
   }
   // Fallback to one-shot
@@ -781,8 +815,7 @@ async function cmdProfile(sid: string, action: string, args: string[]): Promise<
         out({ ok: true, path: outputPath });
         return;
       } catch (e) {
-        err((e as Error).message, 'daemon');
-        process.exit(6);
+        _daemonCommandFailed('/profile/export', e);
       }
     }
     // Fallback to one-shot
@@ -818,8 +851,7 @@ async function cmdProfile(sid: string, action: string, args: string[]): Promise<
         out({ ok: true });
         return;
       } catch (e) {
-        err((e as Error).message, 'daemon');
-        process.exit(6);
+        _daemonCommandFailed('/profile/import', e);
       }
     }
     // Fallback to one-shot
@@ -847,7 +879,7 @@ async function cmdWait(sid: string): Promise<void> {
       out(r as Record<string, unknown>);
       return;
     } catch (e) {
-      _daemonFallback('/wait', e);
+      _daemonCommandFailed('/wait', e);
     }
   }
   const apiKey = getApiKey();
@@ -890,8 +922,7 @@ async function cmdScreenshot(sid: string, args: string[]): Promise<void> {
       out({ ok: true, path: outputPath });
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonCommandFailed('/screenshot', e);
     }
   }
 
@@ -922,8 +953,7 @@ async function cmdSwitchTab(sid: string): Promise<void> {
       out({ ok: true });
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonCommandFailed('/switch-tab', e);
     }
   }
   const apiKey = getApiKey();
@@ -948,8 +978,7 @@ async function cmdConfigure(sid: string, args: string[]): Promise<void> {
       out({ ok: true });
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonCommandFailed('/configure', e);
     }
   }
   const apiKey = getApiKey();
@@ -978,8 +1007,7 @@ async function cmdCdp(sid: string, args: string[]): Promise<void> {
       out(await _daemonRequest('/cdp', { session_id: sid, method, params }));
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonCommandFailed('/cdp', e);
     }
   }
   const apiKey = getApiKey();
@@ -1010,8 +1038,7 @@ async function cmdRequestCaptcha(sid: string, args: string[]): Promise<void> {
       if (result.solved === false) process.exit(1);
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonCommandFailed('/request-captcha', e);
     }
   }
   const apiKey = getApiKey();
@@ -1067,8 +1094,7 @@ async function cmdUpload(sid: string, args: string[]): Promise<void> {
       out(result);
       return;
     } catch (e) {
-      err((e as Error).message, 'daemon');
-      process.exit(6);
+      _daemonCommandFailed('/upload', e);
     }
   }
   // Fallback to one-shot
@@ -1241,7 +1267,7 @@ async function cmdVault(args: string[]): Promise<void> {
               out({ ok: true, id: r.id, session_id: sid });
               break;
             } catch (e) {
-              _daemonFallback('/vault/save', e);
+              _daemonCommandFailed('/vault/save', e);
             }
           }
           const liveClient = await ensureLiveClient();
@@ -1283,7 +1309,7 @@ async function cmdVault(args: string[]): Promise<void> {
               out(r as Record<string, unknown>);
               break;
             } catch (e) {
-              _daemonFallback('/vault/apply', e);
+              _daemonCommandFailed('/vault/apply', e);
             }
           }
           const liveClient = await ensureLiveClient();
@@ -1293,8 +1319,30 @@ async function cmdVault(args: string[]): Promise<void> {
           break;
         }
         if (schedRaw) {
+          // Same rule as above: while a daemon is running, a rent must go
+          // through its socket — one-shot here would be a second connection
+          // under the agent token and the relay would route to it.
+          const sched = Number.parseInt(schedRaw, 10);
+          if (await isRunning()) {
+            try {
+              const result = await _daemonRequest('/rent', {
+                api_key: getApiKey(), schedule: sched, mode: 'incognito', vault: id,
+              }) as Record<string, unknown>;
+              saveSession(result.session_id as string, {
+                session_id: result.session_id as string,
+                chat_topic_id: result.chat_topic_id as string | null,
+                schedule_id: result.schedule_id as number,
+                last_seen_ts: null,
+              });
+              out({ ok: true, vault_session_id: id, session_id: result.session_id });
+              break;
+            } catch (e) {
+              err(`vault apply: daemon error: ${(e as Error).message}`, 'daemon');
+              process.exit(6);
+            }
+          }
           const liveClient = await ensureLiveClient();
-          const browser = await liveClient.rent(Number.parseInt(schedRaw, 10), { human: null, vault: id });
+          const browser = await liveClient.rent(sched, { human: null, vault: id });
           out({ ok: true, vault_session_id: id, session_id: browser.sessionId });
           await closeClient(liveClient);
           break;

@@ -38,7 +38,6 @@ function text(content: unknown): { content: { type: 'text'; text: string }[] } {
 export class CekiMcpServer {
   private apiKey: string;
   private client: Client | null = null;
-  private connectError: Error | null = null;
   private browser: Browser | null = null;
   private mcp: McpServer;
 
@@ -60,13 +59,13 @@ export class CekiMcpServer {
   /** Lazy connect — only browser_rent needs the WS relay; search is plain HTTP. */
   private async ensureClient(): Promise<Client> {
     if (this.client) return this.client;
-    if (this.connectError) throw this.connectError;
     try {
       this.client = await connect(this.apiKey, { reconnect: false });
       return this.client;
     } catch (err) {
-      this.connectError = err instanceof Error ? err : new Error(String(err));
-      throw this.connectError;
+      // Do not cache the failure: a transient connect error used to poison
+      // the MCP server for its whole lifetime (no reconnect until restart).
+      throw err instanceof Error ? err : new Error(String(err));
     }
   }
 
