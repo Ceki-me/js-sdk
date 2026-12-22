@@ -478,7 +478,11 @@ Every 15 minutes, independently:
 
 - **SDK package** — compares the installed version with `registry.npmjs.org`;
   installs a newer one and restarts the daemon only when the daemon holds no
-  live sessions. Failures retry next tick, silently.
+  live sessions. If the daemon stays busy for more than 6 hours with a pending
+  update, the update is applied anyway (the daemon restarts, live sessions
+  end). Failures retry next tick, silently. Set
+  `CEKI_AUTOUPDATER_NO_FORCE=1` to never force the update — it will then wait
+  for an idle daemon indefinitely.
 - **Provider images** — compares each tag's digest with the running
   container's; skips a digest that already failed 3 times until the tag moves;
   defers while the provider has active rentals (`/api/browser/sessions`) or
@@ -497,6 +501,8 @@ Every 15 minutes, independently:
 | `update [--check]` | One manual tick (or just print installed vs latest) |
 
 `CEKI_AUTOUPDATER_DISABLE=1` turns the service off.
+`CEKI_AUTOUPDATER_NO_FORCE=1` disables the 6-hour force-update path: the SDK
+package then waits for an idle daemon (no live sessions) before installing.
 
 #### Browser control
 

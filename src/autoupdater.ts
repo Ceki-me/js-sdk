@@ -38,6 +38,10 @@ import { sameContour } from './daemon.js';
 export const DEFAULT_INTERVAL_SEC = 900; // 15 min
 export const UPDATE_WAIT_SEC = 300;
 export const MAX_ATTEMPTS_PER_DIGEST = 3;
+/** Force the SDK update after the daemon has been busy this long (ms). */
+export const FORCE_UPDATE_AFTER_MS = 6 * 60 * 60 * 1000; // 6 h
+/** Env kill-switch: any non-empty value disables the force path. */
+export const FORCE_UPDATE_ENV = 'CEKI_AUTOUPDATER_NO_FORCE';
 export const UNIT_NAME = 'ceki-autoupdater.service';
 export const UNIT_PATH = `/etc/systemd/system/${UNIT_NAME}`;
 
@@ -72,6 +76,68 @@ export interface UpdateResult {
 export interface TickReport {
   sdk: UpdateResult | null;
   providers: Array<{ name: string; action: string; detail?: string }>;
+}
+
+/**
+ * `busySince` — ISO timestamp of the first tick that saw a pending SDK update
+ * blocked by live daemon sessions. Cleared once the update is applied or the
+ * daemon is idle. Persisted so the 6 h window survives updater restarts.
+ */
+interface AutoupdaterState {
+  busySince?: string | null;
+  busyVersion?: string | null;
+}
+
+export function statePath(): string {
+  return process.env.CEKI_AUTOUPDATER_STATE
+    ?? path.join(cekiHome(), 'autoupdater-state.json');
+}
+
+export function readState(): AutoupdaterState {
+  try {
+    const raw = JSON.parse(fs.readFileSync(statePath(), 'utf-8')) as AutoupdaterState;
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeState(state: AutoupdaterState): void {
+  try {
+    fs.mkdirSync(path.dirname(statePath()), { recursive: true });
+    fs.writeFileSync(statePath(), JSON.stringify(state), 'utf-8');
+  } catch { /* best-effort */ }
+}
+
+/** Team-wide default: force after FORCE_UPDATE_AFTER_MS; `CEKI_AUTOUPDATER_NO_FORCE` opts out. */
+export function forceUpdateEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = env[FORCE_UPDATE_ENV];
+  return v === undefined || v.trim() === '';
+}
+
+export interface ForceState {
+  busySince: string | null;
+  busyVersion: string | null;
+}
+
+/**
+ * Record a busy tick and return how long the update has been blocked.
+ * Resets when the candidate version changes (a new release starts its own
+ * 6 h window) or when an idle/up-to-date tick clears it elsewhere.
+ */
+export function noteBusy(
+  prev: ForceState,
+  version: string,
+  now: number = Date.now(),
+): ForceState {
+  if (prev.busyVersion === version && prev.busySince) return prev;
+  return { busySince: new Date(now).toISOString(), busyVersion: version };
+}
+
+export function busyAgeMs(state: ForceState, now: number = Date.now()): number {
+  if (!state.busySince) return 0;
+  const t = Date.parse(state.busySince);
+  return Number.isNaN(t) ? 0 : Math.max(0, now - t);
 }
 
 export function logPath(): string {
@@ -405,6 +471,11 @@ export interface TickDeps {
   skipSdk?: boolean;
   /** Skip providers. */
   skipProviders?: boolean;
+  /** Clock/state overrides for tests. */
+  now?: () => number;
+  readState?: () => AutoupdaterState;
+  writeState?: (state: AutoupdaterState) => void;
+  forceEnabled?: () => boolean;
 }
 
 export async function tick(deps: TickDeps = {}): Promise<TickReport> {
@@ -415,13 +486,23 @@ export async function tick(deps: TickDeps = {}): Promise<TickReport> {
     try {
       const current = (deps.installed ?? installedVersion)();
       const latest = await (deps.latestSdk ?? (() => latestNpmVersion(fetcher)))();
+      const loadState = deps.readState ?? readState;
+      const saveState = deps.writeState ?? writeState;
       if (isNewer(latest, current)) {
         const sessions = await (deps.daemonSessions ?? (() => daemonSessionCount(fetcher)))();
+        const now = deps.now ?? (() => Date.now());
+        const forceEnabled = deps.forceEnabled ?? (() => forceUpdateEnabled());
+        const state = loadState();
+        const force = state.busyVersion === latest && busyAgeMs(state as ForceState, now()) >= FORCE_UPDATE_AFTER_MS;
         // sessions === null means no daemon running — nothing to disturb.
-        if (sessions === null || sessions === 0) {
+        if (sessions === null || sessions === 0 || (force && forceEnabled())) {
+          if (force && sessions !== null && sessions > 0) {
+            logLine(`sdk force update ${current} -> ${latest}: daemon busy for ${Math.round(busyAgeMs(state as ForceState, now()) / 60000)} min with ${sessions} sessions`);
+          }
           const inst = await (deps.installSdk ?? installNpmPackage)(latest as string);
           if (inst.ok) {
             await (deps.restartDaemon ?? restartSdkDaemon)();
+            saveState({});
             report.sdk = { ok: true, detail: `${current} -> ${latest}` };
             logLine(`sdk updated ${current} -> ${latest}`);
           } else {
@@ -429,9 +510,14 @@ export async function tick(deps: TickDeps = {}): Promise<TickReport> {
             logLine(`sdk update failed: ${inst.error ?? ''}`);
           }
         } else {
+          const next = noteBusy(state as ForceState, latest as string, now());
+          if (next.busySince !== state.busySince) saveState(next);
+          const ageMin = Math.round(busyAgeMs(next, now()) / 60000);
           report.sdk = { ok: false, detail: `daemon busy (${sessions} sessions) — retry next tick` };
+          if (ageMin > 0) report.sdk.detail += ` [blocked ${ageMin} min]`;
         }
       } else {
+        if (loadState().busySince !== undefined) saveState({});
         report.sdk = { ok: true, detail: `up to date (${current})` };
       }
     } catch (e) {
