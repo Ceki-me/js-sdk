@@ -17,10 +17,16 @@ import * as path from 'node:path';
 // Never write to the real ~/.ceki/autoupdater.log from unit tests.
 beforeAll(() => {
   process.env.CEKI_AUTOUPDATER_LOG = path.join(os.tmpdir(), `ceki-autoupdater-test-${process.pid}.log`);
+  process.env.CEKI_AUTOUPDATER_STATE = path.join(os.tmpdir(), `ceki-autoupdater-state-${process.pid}.json`);
 });
+import * as fs from 'node:fs';
 import {
+  FORCE_UPDATE_AFTER_MS,
   MAX_ATTEMPTS_PER_DIGEST,
+  busyAgeMs,
+  forceUpdateEnabled,
   isNewer,
+  noteBusy,
   parseImageRef,
   remoteDigest,
   tick,
@@ -252,5 +258,139 @@ describe('autoupdater: tick', () => {
     });
     expect(report.sdk?.ok).toBe(false);
     expect(report.sdk?.detail).toContain('retry next tick');
+  });
+});
+
+describe('autoupdater: force update after long busy', () => {
+  it('force-updates a busy daemon after FORCE_UPDATE_AFTER_MS', async () => {
+    const installSdk = vi.fn(async () => ({ ok: true }));
+    const restartDaemon = vi.fn(async () => true);
+    const state = { busySince: new Date(1000).toISOString(), busyVersion: '1.29.3' };
+    const now = () => 1000 + FORCE_UPDATE_AFTER_MS + 1;
+    const report = await tick({
+      installed: () => '1.29.2',
+      latestSdk: async () => '1.29.3',
+      daemonSessions: async () => 2,
+      installSdk,
+      restartDaemon,
+      skipProviders: true,
+      now,
+      readState: () => state,
+      writeState: () => {},
+      forceEnabled: () => true,
+    });
+    expect(installSdk).toHaveBeenCalledWith('1.29.3');
+    expect(restartDaemon).toHaveBeenCalled();
+    expect(report.sdk?.ok).toBe(true);
+  });
+
+  it('keeps deferring while the busy window is under FORCE_UPDATE_AFTER_MS', async () => {
+    const installSdk = vi.fn(async () => ({ ok: true }));
+    const state = { busySince: new Date(1000).toISOString(), busyVersion: '1.29.3' };
+    const report = await tick({
+      installed: () => '1.29.2',
+      latestSdk: async () => '1.29.3',
+      daemonSessions: async () => 2,
+      installSdk,
+      restartDaemon: async () => true,
+      skipProviders: true,
+      now: () => 1000 + FORCE_UPDATE_AFTER_MS - 1,
+      readState: () => state,
+      writeState: () => {},
+      forceEnabled: () => true,
+    });
+    expect(installSdk).not.toHaveBeenCalled();
+    expect(report.sdk?.detail).toContain('busy');
+  });
+
+  it('does not force when disabled via env flag', async () => {
+    const installSdk = vi.fn(async () => ({ ok: true }));
+    const state = { busySince: new Date(1000).toISOString(), busyVersion: '1.29.3' };
+    const report = await tick({
+      installed: () => '1.29.2',
+      latestSdk: async () => '1.29.3',
+      daemonSessions: async () => 2,
+      installSdk,
+      restartDaemon: async () => true,
+      skipProviders: true,
+      now: () => 1000 + FORCE_UPDATE_AFTER_MS + 1,
+      readState: () => state,
+      writeState: () => {},
+      forceEnabled: () => false,
+    });
+    expect(installSdk).not.toHaveBeenCalled();
+    expect(report.sdk?.detail).toContain('busy');
+  });
+
+  it('records busySince on the first busy tick and reuses it on subsequent ones', async () => {
+    const writes: unknown[] = [];
+    let current: { busySince?: string | null; busyVersion?: string | null } = {};
+    const common = {
+      installed: () => '1.29.2',
+      latestSdk: async () => '1.29.3',
+      daemonSessions: async () => 1,
+      installSdk: async () => ({ ok: true }),
+      restartDaemon: async () => true,
+      skipProviders: true,
+      forceEnabled: () => true,
+      readState: () => current,
+      writeState: (s: typeof current) => { current = s; writes.push(s); },
+    };
+    await tick({ ...common, now: () => 1000 });
+    expect(writes).toHaveLength(1);
+    expect(current.busySince).toBe(new Date(1000).toISOString());
+    await tick({ ...common, now: () => 999999 });
+    expect(writes).toHaveLength(1);
+    expect(current.busySince).toBe(new Date(1000).toISOString());
+  });
+
+  it('restarts the busy window when a newer version appears', async () => {
+    const state = { busySince: new Date(1000).toISOString(), busyVersion: '1.29.3' };
+    const writes: unknown[] = [];
+    const installSdk = vi.fn(async () => ({ ok: true }));
+    const report = await tick({
+      installed: () => '1.29.2',
+      latestSdk: async () => '1.29.4',
+      daemonSessions: async () => 1,
+      installSdk,
+      restartDaemon: async () => true,
+      skipProviders: true,
+      now: () => 1000 + FORCE_UPDATE_AFTER_MS + 1,
+      readState: () => state,
+      writeState: (s) => { writes.push(s); },
+      forceEnabled: () => true,
+    });
+    expect(installSdk).not.toHaveBeenCalled();
+    expect(writes[0]).toMatchObject({ busyVersion: '1.29.4' });
+  });
+
+  it('clears busy state once the update is applied', async () => {
+    const state = { busySince: new Date(1000).toISOString(), busyVersion: '1.29.3' };
+    const writes: unknown[] = [];
+    await tick({
+      installed: () => '1.29.2',
+      latestSdk: async () => '1.29.3',
+      daemonSessions: async () => 0,
+      installSdk: async () => ({ ok: true }),
+      restartDaemon: async () => true,
+      skipProviders: true,
+      readState: () => state,
+      writeState: (s) => { writes.push(s); },
+      forceEnabled: () => true,
+    });
+    expect(writes).toEqual([{}]);
+  });
+
+  it('forceUpdateEnabled is on by default and off with the env flag', () => {
+    expect(forceUpdateEnabled({})).toBe(true);
+    expect(forceUpdateEnabled({ CEKI_AUTOUPDATER_NO_FORCE: '1' })).toBe(false);
+    expect(forceUpdateEnabled({ CEKI_AUTOUPDATER_NO_FORCE: '' })).toBe(true);
+  });
+
+  it('noteBusy / busyAgeMs helpers', () => {
+    const first = noteBusy({ busySince: null, busyVersion: null }, '1.29.3', 5000);
+    expect(first).toEqual({ busySince: new Date(5000).toISOString(), busyVersion: '1.29.3' });
+    expect(noteBusy(first, '1.29.3', 9000)).toEqual(first);
+    expect(busyAgeMs(first, 5000 + 60000)).toBe(60000);
   });
 });
