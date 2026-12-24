@@ -155,6 +155,8 @@ Close all sessions and the connection.
 ```typescript
 await browser.navigate(url)                      // Navigate, then return the page graph (nodes + compact)
 await browser.navigate(url, 30000, { content: false })  // Navigation only, skip the graph
+await browser.navigate(url, 30000, { solveChallenge: true })  // Click through a Cloudflare interstitial
+await browser.solveChallenge()                    // Click through a challenge on the current page
 await browser.click(x, y)                         // Click at coordinates
 await browser.type(text)                          // Type text — one Ceki.typeText command; extension does per-char keydown/keyUp + humanizer delays
 await browser.scroll({ deltaY: -300 })            // Scroll
@@ -403,6 +405,42 @@ same document.
 without it; `page()`/`act()` throw a clear error until it's installed, and
 `navigate()` returns `{ok, url, frameId, warning}` instead of the graph.
 
+#### Cloudflare interstitials
+
+Some sites answer a real browser with a Cloudflare "Just a moment..." page
+instead of the content. That page can be clicked through from a real browser —
+it is a checkbox, not an unsolvable puzzle. Pass `solveChallenge: true` to
+opt in:
+
+```ts
+const g = await browser.navigate('https://example.com/', 30000, { solveChallenge: true });
+if (g.challengeSolved) console.log('cleared a challenge');
+```
+
+With the flag on, `navigate()` classifies the page right after load. A
+challenge is clicked through (a small grid of points around the centre of the
+viewport, re-checked after each click — bounded by a time budget), then the
+document is waited on and classified again before the graph is parsed. The
+result carries `challengeSolved: true`.
+
+A hard refusal is never clicked through and throws `CloudflareChallengeError`
+with a `kind`:
+
+| `kind` | Meaning |
+|---|---|
+| `ip` | Egress IP refused ("Humans only", error 1020, network-security block) |
+| `geo` | The target does not serve the egress region |
+| `verification` | "Additional Verification Required", no widget to click |
+| `unknown` | The page could not be read (CDP failure) or the challenge did not clear |
+
+`browser.solveChallenge(opts?)` does the same on the current page without
+navigating, returning `{ solved, kind? }` instead of throwing; the default
+budget is 25 s.
+
+By default the flag is **off** and `navigate()` sends no extra CDP commands —
+the classification and clicks only happen when you ask for them. The pure
+detector is exported too: `import { looksLikeChallenge } from '@ceki/sdk'`.
+
 ### Commands
 
 #### Discovery and lifecycle
@@ -508,7 +546,7 @@ package then waits for an idle daemon (no live sessions) before installing.
 
 | Command | Description |
 |---|---|
-| `navigate SID URL [--no-human\|--raw] [--no-content] [--viewport-only]` | Open URL and print the page graph (humanized by default; `--no-human` skips pre/post delays, `--no-content` skips the graph) |
+| `navigate SID URL [--no-human\|--raw] [--no-content] [--viewport-only] [--solve-challenge]` | Open URL and print the page graph (humanized by default; `--no-human` skips pre/post delays, `--no-content` skips the graph, `--solve-challenge` clicks through a Cloudflare challenge page) |
 | `click SID X Y [--no-human\|--raw]` | Click at viewport coordinates (mousemove trail ON by default; `--no-human` for direct jump) |
 | `type SID TEXT [--selector CSS] [--no-human\|--raw]` | Type text (humanized by default; `--no-human` for flat keystrokes) |
 | `scroll SID X Y DY [--no-human\|--raw]` | Scroll from (X, Y) by `DY` pixels (eased by default; `--no-human` for raw CDP wheel) |

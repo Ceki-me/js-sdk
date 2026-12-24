@@ -130,11 +130,14 @@ export class CekiMcpServer {
           .describe('Return the page graph (default true). false = navigation result only'),
         viewport_only: z.boolean().optional()
           .describe('Drop graph nodes outside the viewport'),
+        solve_challenge: z.boolean().optional()
+          .describe('Click through a Cloudflare interstitial (default false)'),
       },
     }, async (args) => {
       const result = await this.requireBrowser().navigate(args.url, args.timeout ?? 30000, {
         content: args.content,
         viewportOnly: args.viewport_only,
+        solveChallenge: args.solve_challenge,
       });
       return text(result);
     });

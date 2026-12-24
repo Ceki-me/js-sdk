@@ -139,6 +139,24 @@ export class CaptchaTimeoutError extends CaptchaError {
   }
 }
 
+/**
+ * The target refused the request or a Cloudflare interstitial could not be
+ * cleared. `kind` says which shape of refusal it was:
+ *
+ *   - `ip`           egress IP burned ("Humans only" / 1020 / network security)
+ *   - `geo`          the target does not serve the egress region
+ *   - `verification` "Additional Verification Required", no widget to click
+ *   - `unknown`      the page could not be read at all (CDP failure)
+ */
+export class CloudflareChallengeError extends CekiBrowserError {
+  kind: 'ip' | 'geo' | 'verification' | 'unknown';
+  constructor(kind: 'ip' | 'geo' | 'verification' | 'unknown', message?: string) {
+    super(message ?? `Cloudflare ${kind === 'unknown' ? 'page state unreadable' : `blocked (${kind})`}`);
+    this.name = 'CloudflareChallengeError';
+    this.kind = kind;
+  }
+}
+
 export class ChatSendFailed extends CekiBrowserError {
   status: number;
   messageText: string;

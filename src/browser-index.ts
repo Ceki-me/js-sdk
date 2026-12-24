@@ -50,7 +50,9 @@ export {
   ChatSendFailed,
   CaptchaError,
   CaptchaTimeoutError,
+  CloudflareChallengeError,
 } from './errors.js';
+export { looksLikeChallenge } from './challenge.js';
 export type {
   ConnectOptions,
   BrowserOption,

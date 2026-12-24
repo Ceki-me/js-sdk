@@ -714,6 +714,7 @@ export class DaemonServer {
       human: human ? undefined : false,
       content: params.content !== false,
       viewportOnly: Boolean(params.viewport_only),
+      solveChallenge: Boolean(params.solve_challenge),
     });
   }
 

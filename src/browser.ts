@@ -1,6 +1,7 @@
 // NOTE: `mime-types` (node:path dep) replaced by inline _detectMime table so
 // this module stays browser-bundle-safe.
-import { TimeoutError, SessionEnded, CaptchaError, CaptchaTimeoutError } from './errors.js';
+import { TimeoutError, SessionEnded, CaptchaError, CaptchaTimeoutError, CloudflareChallengeError } from './errors.js';
+import { classifyPage, solveChallengePage } from './challenge.js';
 import { BrowserChat } from './chat.js';
 import { BrowserProfile } from './profile.js';
 import { BrowserVault } from './vault.js';
@@ -321,7 +322,7 @@ export class Browser {
   async navigate(
     url: string,
     timeout = 30000,
-    opts?: { human?: boolean; content?: boolean; viewportOnly?: boolean },
+    opts?: { human?: boolean; content?: boolean; viewportOnly?: boolean; solveChallenge?: boolean },
   ): Promise<Record<string, unknown>> {
     const h = this._humanizeForCall(opts?.human);
     if (h) await h.before('navigate');
@@ -353,6 +354,13 @@ export class Browser {
     nav.url = landedUrl || String(result.url ?? url);
     if (isErrorPage) return nav;
 
+    // Opt-in Cloudflare handling: nothing below runs unless explicitly asked,
+    // so the default path makes zero extra CDP calls.
+    if (opts?.solveChallenge === true) {
+      const outcome = await this._resolveChallenge(timeout);
+      if (outcome.solved) nav.challengeSolved = true;
+    }
+
     try {
       const graph = await this._graphPayload({ url: nav.url as string, viewportOnly: opts?.viewportOnly, timeout });
       // nav wins: it carries the live location.href, while the graph's url is
@@ -363,6 +371,71 @@ export class Browser {
       // blanks its body must never turn a successful navigation into an error.
       return { ...nav, warning: (e as Error).message };
     }
+  }
+
+  /**
+   * Classify the loaded page and, when it is a Cloudflare challenge, click
+   * through it and re-check. `blocked` and `unknown` pages throw
+   * {@link CloudflareChallengeError} with the matching `kind`; `ok` returns
+   * `{solved: false}`.
+   */
+  private async _resolveChallenge(timeout: number): Promise<{ solved: boolean }> {
+    let classified = await classifyPage(this, Math.min(timeout, 15000));
+    if (classified.state === 'blocked') {
+      throw new CloudflareChallengeError(classified.kind ?? 'ip');
+    }
+    if (classified.state === 'unknown') {
+      throw new CloudflareChallengeError('unknown');
+    }
+    if (classified.state === 'ok') return { solved: false };
+
+    // The caller's timeout doubles as the solve budget: a small one must
+    // bound the click-through, not be stretched out.
+    const solved = await solveChallengePage(this, Date.now() + timeout);
+    if (!solved) {
+      throw new CloudflareChallengeError('unknown', 'Cloudflare challenge not solved');
+    }
+    // The challenge resolves into a fresh document; wait for it to settle
+    // before parsing, otherwise the DOM is still the challenge shell.
+    await this._waitForLoad();
+
+    // solveChallengePage reports success as soon as the page stops looking
+    // like a challenge — a challenge that reloads into *another* challenge
+    // passes that check. Re-classify so an interstitial is never returned as
+    // content.
+    classified = await classifyPage(this, Math.min(timeout, 15000));
+    if (classified.state === 'blocked') {
+      throw new CloudflareChallengeError(classified.kind ?? 'ip', 'Blocked by Cloudflare after solving');
+    }
+    if (classified.state === 'unknown') {
+      throw new CloudflareChallengeError('unknown', 'Page state unreadable after solving');
+    }
+    if (classified.state === 'challenge') {
+      throw new CloudflareChallengeError('unknown', 'Cloudflare challenge still present after solving');
+    }
+    return { solved: true };
+  }
+
+  /**
+   * Try to clear a Cloudflare interstitial on the current page, without
+   * navigating. Returns `{solved: true}` once the page reads back clean;
+   * `blocked` refusals come back as `{solved: false, kind: 'ip'|'geo'|'verification'}`
+   * instead of throwing, so a caller can inspect the refusal.
+   */
+  async solveChallenge(
+    opts?: { timeout?: number },
+  ): Promise<{ solved: boolean; kind?: 'ip' | 'geo' | 'verification' | 'unknown' }> {
+    const timeout = opts?.timeout ?? 25000;
+    const classified = await classifyPage(this, Math.min(timeout, 15000));
+    if (classified.state === 'blocked') return { solved: false, kind: classified.kind ?? 'ip' };
+    if (classified.state === 'unknown') return { solved: false, kind: 'unknown' };
+    if (classified.state === 'ok') return { solved: true };
+
+    const solved = await solveChallengePage(this, Date.now() + timeout);
+    if (!solved) return { solved: false, kind: 'unknown' };
+    const after = await classifyPage(this, Math.min(timeout, 15000));
+    if (after.state === 'ok') return { solved: true };
+    return { solved: false, kind: after.kind ?? 'unknown' };
   }
 
   /**
