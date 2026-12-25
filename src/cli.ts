@@ -453,11 +453,13 @@ async function cmdNavigate(sid: string, args: string[]): Promise<void> {
   const raw = parseNoHuman(args);
   const noContent = args.includes('--no-content');
   const viewportOnly = args.includes('--viewport-only');
+  const solveChallenge = args.includes('--solve-challenge');
   // Try daemon
   if (await isRunning()) {
     try {
       const result = await _daemonRequest('/navigate', {
         session_id: sid, url, human: !raw, content: !noContent, viewport_only: viewportOnly,
+        solve_challenge: solveChallenge,
       }) as Record<string, unknown>;
       out(result);
       return;
@@ -473,6 +475,7 @@ async function cmdNavigate(sid: string, args: string[]): Promise<void> {
       human: raw ? false : undefined,
       content: !noContent,
       viewportOnly,
+      solveChallenge,
     });
     out(result);
   } finally {
@@ -1508,7 +1511,7 @@ Commands:
   page <sid> [--url URL] [--viewport-only]
   action <sid> <node> [--value TEXT]   (node: 45 | click[45] | fill[45]:text)
   screenshot <sid> -o PATH [--full] [--format png|jpeg]
-  navigate <sid> <url> [--no-human|--raw] [--no-content] [--viewport-only]  (returns the page graph)
+  navigate <sid> <url> [--no-human|--raw] [--no-content] [--viewport-only] [--solve-challenge]  (returns the page graph)
   click <sid> <x> <y> [--no-human|--raw]
   type <sid> "<text>" [--no-human|--raw]   (humanized by default)
   scroll <sid> <x> <y> <dy> [--no-human|--raw]
