@@ -1117,11 +1117,24 @@ export class Browser {
    */
   async sendInput(payload: Record<string, unknown>): Promise<void> {
     for (const cdp of toCdpInputCommands(payload)) {
+      // `_ceki_instant` — this is live canvas input: a human is already
+      // moving their own mouse/keyboard, so the extension's mouse trajectory
+      // humanizer (which delays the press by 0.5-1.5s and lets the release
+      // overtake it) must be skipped. Unlike `_ceki_raw`, it only bypasses
+      // the synthetic trajectory; the extension strips the marker before
+      // forwarding to CDP.
+      //
+      // Deliberately set here rather than in toCdpInputCommands(): that
+      // converter stays a pure payload → CDP mapping (its contract is shared
+      // with callers that may want the plain commands). The humanized agent
+      // API (click/type/scroll/navigate/press) goes through send() and must
+      // stay WITHOUT the marker — there the humanizer is the feature.
+      const params = { ...(cdp.params ?? {}), _ceki_instant: true };
       // Fire-and-forget: input must not stall on a CDP response round-trip
       // (each click/move would otherwise wait on a pending CDP + 30s timer,
       // queuing up fast user input and making the webmor feel laggy). Route
       // through the session's chosen transport — same as send() does.
-      await this._sendInputNoWait(cdp.method, cdp.params ?? {});
+      await this._sendInputNoWait(cdp.method, params);
     }
   }
 
